@@ -1,6 +1,67 @@
 # Pronunciation Customization
 
-VoiceMode allows you to customize how words and phrases are pronounced through pronunciation rules configured via environment variables.
+VoiceMode improves TTS pronunciation in two layers:
+
+1. **Automatic** — a built-in dejargonizer respells common acronyms, jargon, and
+   code identifiers with no configuration. This handles most cases.
+2. **Custom rules** — regex substitutions you define via environment variables
+   for anything the automatic layer doesn't cover (names, brands, project-specific
+   terms) or gets wrong.
+
+The TTS engines are grapheme-based and have no phoneme/IPA/SSML input, so every
+"pronunciation hint" here is just an ASCII respelling of the text before it's
+spoken.
+
+## Automatic Pronunciation (Dejargonizer)
+
+Enabled by default — you don't need to configure anything. Before speech, VoiceMode:
+
+- **Spells out initialisms.** Vowelless all-caps tokens are always spelled out
+  (`AWS` → `A W S`, `SSH` → `S S H`, `DNS` → `D N S`). Vowel-containing ones are
+  spelled out only when known to be initialisms (`API` → `A P I`, `ID` → `I D`),
+  so pronounceable acronyms like `NASA`, `REST`, and `JSON` are left alone.
+- **Splits code identifiers.** camelCase, snake_case, and letter/digit boundaries
+  are broken into words: `getUserById` → `get User By Id`, `text_to_speech` →
+  `text to speech`, `S3` → `S 3`.
+- **Applies a shared tech lexicon** for lowercase jargon and acronyms whose
+  letter-spelling would be wrong: `aws`, `nginx` → `engine X`, `kubectl` →
+  `koob cuttle`, `k8s` → `kubernetes`, `json` → `jason`. This list lives in
+  `voice_mode/tech_lexicon.py` — for a broadly-useful term, add it there (and
+  open a PR) rather than writing a custom rule.
+
+Ordinary prose is left untouched (`I live here`, `a lively dog`, `NASA`).
+
+### Built-in rules
+
+A small set of rules ships built-in for homographs the dejargonizer can't catch
+(they're ordinary English words, not jargon). Currently:
+
+- `live` → `lyve` — agents overwhelmingly mean the adjective ("the service is
+  **live**"), but the engines default to the verb ("I **live** here"). The
+  adjective sense wins by default.
+
+Built-in rules run **before** your custom rules, so you can override them (see
+[Overriding automatic pronunciation](#overriding-automatic-pronunciation)).
+
+### Disabling the dejargonizer
+
+```bash
+export VOICEMODE_AUTO_RESPELL=false
+```
+
+Built-in and custom rules still apply; only the automatic structural respelling
+is turned off.
+
+### Overriding automatic pronunciation
+
+The pipeline runs in this order: **built-in rules → your custom rules →
+automatic dejargonizer**. Custom rules run before the dejargonizer and operate on
+the original text, so a custom rule wins over the automatic behavior for any term
+it matches. For example, to speak `AWS` as the full name instead of letters:
+
+```bash
+export VOICEMODE_PRONOUNCE='TTS \bAWS\b "Amazon Web Services"'
+```
 
 ## Quick Start
 
@@ -78,6 +139,11 @@ TTS \bAWS\b "A W S" # Amazon Web Services
 ```
 
 ### Technical Acronyms
+
+> **Note:** Most common acronyms (`AWS`, `SSH`, `DNS`, `API`, …) are already
+> handled by the [automatic dejargonizer](#automatic-pronunciation-dejargonizer).
+> The examples below illustrate the rule format; you only need a custom rule for
+> a term the automatic layer misses or gets wrong.
 
 ```bash
 # Networking terms
