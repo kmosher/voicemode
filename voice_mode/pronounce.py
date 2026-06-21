@@ -17,7 +17,42 @@ from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 import os
 
+from voice_mode.tech_lexicon import TECH_LEXICON
+
 logger = logging.getLogger(__name__)
+
+
+# Built-in TTS rules, applied before any user rules. These cover homographs the
+# structural dejargonizer (auto_respell) deliberately won't touch — they're
+# ordinary English words, not jargon — but that our grapheme-trained engines
+# read in the wrong sense for how agents actually use them.
+#
+#   live -> lyve : agents overwhelmingly mean the adjective ("the service is
+#     live", /laɪv/), but F5-TTS/VoxCPM2 default to the verb ("I live here",
+#     /lɪv/). Announcements effectively never use the verb sense, so a blanket
+#     respell is the right trade. "lyve" reliably triggers the long-i; "laiv"
+#     can read as "lay-iv" on a grapheme model. \blive\b leaves "alive",
+#     "lively", "livestream", "deliver" untouched (word boundaries).
+BUILTIN_TTS_RULES = r"""
+TTS \blive\b lyve # adjective sense — agents say "X is live", ~never the verb
+"""
+
+# Vowels for the all-caps initialism test. Y is treated as a consonant on
+# purpose so vowelless-looking initialisms like TTY/PTY get spelled out.
+_RESPELL_VOWELS = frozenset("AEIOU")
+
+# Common vowel-containing initialisms that SHOULD be spelled out letter-by-letter.
+# The vowelless case (AWS, SQL, DNS, ...) is handled automatically — no English
+# word is all-consonants — but these contain a vowel and would otherwise be
+# mistaken for pronounceable acronyms (NASA, JSON) and left alone.
+_KNOWN_INITIALISMS = frozenset({
+    "ID", "API", "UI", "UX", "IO", "OS", "AI", "IP", "IDE", "ORM",
+    "EOF", "EOL", "URI", "GPU", "CPU", "RAM", "ROM", "SSD", "USB", "PDF",
+})
+
+# A "word" for the dejargonizer: a run of letters/digits/underscores. We split
+# these internally on snake_case, camelCase, and letter<->digit boundaries.
+_RESPELL_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 
 
 @dataclass
@@ -121,6 +156,69 @@ def parse_compact_rules(text: str) -> Dict[str, List[PronounceRule]]:
     return rules
 
 
+def _split_token(token: str) -> List[str]:
+    """Split a compound identifier into spoken parts.
+
+    Breaks on snake_case/underscore, camelCase, and letter<->digit boundaries
+    so ``getUserById`` -> ``["get", "User", "By", "Id"]`` and ``S3`` ->
+    ``["S", "3"]``. Acronym runs are kept whole (``HTTPServer`` ->
+    ``["HTTP", "Server"]``) so the initialism test below can spell them out.
+    """
+    s = token.replace("_", " ")
+    s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", s)      # getUser  -> get User
+    s = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", s)    # HTTPServer -> HTTP Server
+    s = re.sub(r"(?<=[A-Za-z])(?=[0-9])", " ", s)      # S3 -> S 3
+    s = re.sub(r"(?<=[0-9])(?=[A-Za-z])", " ", s)      # v7 -> v 7
+    return s.split()
+
+
+def _respell_part(part: str) -> str:
+    """Respell a single atomic part (no internal boundaries left to split)."""
+    # 1. Named lexicon — the only thing that can catch lowercase jargon (aws,
+    #    nginx) and acronyms whose letter-spelling would be wrong (json -> jason).
+    spoken = TECH_LEXICON.get(part.lower())
+    if spoken is not None:
+        return spoken
+
+    # 2. Structural initialism spell-out, but ONLY for fully-uppercase tokens.
+    #    Applying this to lowercase would mangle ordinary words ("by" -> "B Y").
+    if part.isupper() and part.isalpha() and 2 <= len(part) <= 6:
+        has_vowel = bool(set(part) & _RESPELL_VOWELS)
+        # Vowelless all-caps is virtually always an initialism (AWS, SQL, DNS).
+        # Vowel-containing all-caps is ambiguous (NASA vs API) — only spell out
+        # the ones we explicitly know to be initialisms; leave the rest as words.
+        if not has_vowel or part in _KNOWN_INITIALISMS:
+            return " ".join(part)
+
+    return part
+
+
+def auto_respell(text: str) -> str:
+    """Deterministically respell jargon/acronyms/identifiers for TTS.
+
+    A structural normalizer (no LLM, no per-word maintenance) that splits
+    compound identifiers, spells out initialisms, and applies the shared tech
+    lexicon. Leaves ordinary prose untouched. See ``_respell_part`` for the
+    per-token rules.
+    """
+    def _replace(match: re.Match) -> str:
+        token = match.group(0)
+        # Whole-token lexicon lookup first, so glued digit-keys (k8s, ec2, s3)
+        # match before _split_token would break them into pieces.
+        whole = TECH_LEXICON.get(token.lower())
+        if whole is not None:
+            return whole
+        parts = [_respell_part(p) for p in _split_token(token) if p]
+        return " ".join(parts) if parts else token
+
+    return _RESPELL_TOKEN_RE.sub(_replace, text)
+
+
+def is_auto_respell_enabled() -> bool:
+    """Whether the structural dejargonizer runs (default: on)."""
+    return os.environ.get("VOICEMODE_AUTO_RESPELL", "true").lower() == "true"
+
+
 class PronounceManager:
     """Manages pronunciation rules for TTS and STT corrections."""
     
@@ -157,6 +255,15 @@ class PronounceManager:
         """Load rules from environment variables."""
         self.rules = {'tts': [], 'stt': []}
 
+        # Built-in rules first so user rules can override them (later rules in
+        # the list run later and win on overlap).
+        try:
+            builtin = parse_compact_rules(BUILTIN_TTS_RULES)
+            self.rules['tts'].extend(builtin['tts'])
+            self.rules['stt'].extend(builtin['stt'])
+        except Exception as e:
+            logger.error(f"Failed to parse built-in rules: {e}")
+
         # Load from environment variables
         rule_texts = self._load_from_env_vars()
 
@@ -182,11 +289,21 @@ class PronounceManager:
         """
         log_substitutions = os.environ.get('VOICEMODE_PRONUNCIATION_LOG_SUBSTITUTIONS', '').lower() == 'true'
 
+        # Explicit rules (built-in homographs + user) run first and operate on
+        # the original text the agent wrote.
         for rule in self.rules['tts']:
             original = text
             text, applied = rule.apply(text)
             if applied and log_substitutions:
                 logger.info(f"Pronunciation TTS: {rule.pattern} → {rule.replacement}: \"{original}\" → \"{text}\"")
+
+        # The structural dejargonizer runs last, as the catch-all for whatever
+        # the explicit rules didn't name.
+        if is_auto_respell_enabled():
+            before = text
+            text = auto_respell(text)
+            if log_substitutions and text != before:
+                logger.info(f"Pronunciation TTS auto-respell: \"{before}\" → \"{text}\"")
 
         return text
 
