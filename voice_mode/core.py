@@ -487,17 +487,25 @@ async def text_to_speech(
                     # Fallback to file-based playback methods
                     logger.info("Attempting alternative playback methods...")
                     
-                    # Try using PyDub's playback (requires simpleaudio or pyaudio)
+                    # Play via an external player subprocess. Never fall back to
+                    # in-process pydub/simpleaudio playback: simpleaudio frees
+                    # Python objects from the CoreAudio callback thread without
+                    # the GIL and segfaults the whole MCP server on macOS.
                     try:
-                        from pydub.playback import play as pydub_play
-                        logger.debug("Using PyDub playback...")
-                        pydub_play(audio)
-                        logger.info("✓ TTS played successfully with PyDub")
+                        import shutil as _shutil
+                        import subprocess
+                        if _shutil.which('afplay'):
+                            player_cmd = ['afplay', tmp_file.name]
+                        else:
+                            player_cmd = ['ffplay', '-nodisp', '-autoexit', '-loglevel', 'quiet', tmp_file.name]
+                        logger.debug(f"Using external player: {player_cmd[0]}...")
+                        subprocess.run(player_cmd, capture_output=True, timeout=120, check=True)
+                        logger.info(f"✓ TTS played successfully with {player_cmd[0]}")
                         os.unlink(tmp_file.name)
                         metrics['playback'] = time.perf_counter() - playback_start
                         return True, metrics
-                    except Exception as pydub_error:
-                        logger.error(f"PyDub playback failed: {pydub_error}")
+                    except Exception as player_error:
+                        logger.error(f"External player playback failed: {player_error}")
                     
                     # Last resort: save to user's home directory for manual playback
                     try:
