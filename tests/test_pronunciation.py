@@ -2,7 +2,11 @@
 
 import os
 import pytest
-from voice_mode.pronounce import parse_compact_rules, PronounceManager
+from voice_mode.pronounce import parse_compact_rules, PronounceManager, BUILTIN_TTS_RULES
+
+# PronounceManager always prepends the built-in rules; env-loading tests
+# assert counts relative to this baseline so new built-ins don't break them.
+N_BUILTIN_TTS = len(parse_compact_rules(BUILTIN_TTS_RULES)['tts'])
 
 
 def test_parse_basic_tts_rule():
@@ -113,8 +117,9 @@ def test_manager_loads_from_env():
     try:
         os.environ['VOICEMODE_PRONOUNCE'] = 'TTS bag carrier'
         manager = PronounceManager()
-        assert len(manager.rules['tts']) == 1
-        assert manager.rules['tts'][0].pattern == 'bag'
+        assert len(manager.rules['tts']) == N_BUILTIN_TTS + 1
+        # User rules load after built-ins (so they win on overlap)
+        assert manager.rules['tts'][-1].pattern == 'bag'
     finally:
         # Restore original env
         if original:
@@ -160,7 +165,7 @@ def test_manager_multiple_env_vars():
         os.environ['VOICEMODE_PRONOUNCE'] = 'TTS bag carrier'
         os.environ['VOICEMODE_PRONOUNCE_TEST'] = 'STT carrier bag'
         manager = PronounceManager()
-        assert len(manager.rules['tts']) == 1
+        assert len(manager.rules['tts']) == N_BUILTIN_TTS + 1
         assert len(manager.rules['stt']) == 1
     finally:
         # Restore original env
