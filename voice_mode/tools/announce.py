@@ -133,9 +133,13 @@ async def announce(
     • USE converse: two-way conversation, when you want the user's spoken
       response captured, multi-agent coordination via the conch.
 
-    Returns the resolved voice ID and a confirmation that the announcement
-    was scheduled. The string format is intentionally short to avoid
-    polluting the caller's context with tool-result chrome.
+    Returns the spoken message (first line, 🔊-prefixed) plus a short
+    scheduled/done confirmation with the resolved voice ID. The echo is
+    deliberate: it puts the announcement text in the tool result itself, so
+    a user who can't hear the audio still sees what was said in the UI —
+    without depending on the calling agent mirroring it in prose. Callers
+    SHOULD still repeat the message as the final text of their turn; text
+    emitted between tool calls is easy to miss in some UIs.
     """
     if not message or not message.strip():
         return "✗ announce: empty message, nothing scheduled"
@@ -153,7 +157,7 @@ async def announce(
         # gets a real completion signal. _speak_in_background swallows errors,
         # so this resolves once audio has actually finished playing.
         await _speak_in_background(message, resolved_voice, speed)
-        return f"✓ done{voice_note}"
+        return f'🔊 "{message}"\n✓ done{voice_note}'
 
     task = asyncio.create_task(
         _speak_in_background(message, resolved_voice, speed)
@@ -161,4 +165,4 @@ async def announce(
     _pending.add(task)
     task.add_done_callback(_pending.discard)
 
-    return f"✓ scheduled{voice_note}"
+    return f'🔊 "{message}"\n✓ scheduled{voice_note}'
