@@ -1,6 +1,6 @@
 # Voice MCP Makefile
 
-.PHONY: help install dev-install clean \
+.PHONY: help install dev-install fold-install clean \
 	build build-package build-installer build-dev \
 	test test-package test-all test-unit test-integration test-parallel test-markers \
 	coverage coverage-html coverage-xml \
@@ -22,6 +22,7 @@ help:
 	@echo "Development:"
 	@echo "  install       - Install package in normal mode"
 	@echo "  dev-install   - Install package in editable mode with dev dependencies"
+	@echo "  fold-install  - Reinstall the MCP server from this checkout (run by wt-fold)"
 	@echo "  clean         - Remove all build artifacts and caches"
 	@echo ""
 	@echo "Testing:"
@@ -103,6 +104,31 @@ dev-install:
 	@echo "Installing voice-mode with development dependencies..."
 	uv pip install -e ".[dev,test]"
 	@echo "Development installation complete!"
+
+# Reinstall the MCP server from this checkout. wt-fold runs this after landing a
+# change, so the installed server matches what was just merged.
+#
+# Deliberately not editable. An editable install points every Claude session's
+# MCP server at this working tree, so all of them import whatever it currently
+# holds: a half-saved file or a branch switch breaks every session at once, and
+# nothing in the failure names the checkout as the cause.
+#
+# The bin directory has to be on the *system* PATH. An MCP server inherits the
+# PATH of whatever launched Claude, and a non-interactive shell never sources
+# ~/.zshrc — so ~/.local/bin is absent exactly when Claude was started from a
+# script or a launch agent. /opt/ai-tools/bin is in nix-darwin's
+# environment.systemPath (see dotfiles nix/ai-tools.nix) and resolves everywhere.
+#
+# --managed-python keeps the venv on a uv-owned interpreter. Built against
+# Homebrew's python, the venv's base interpreter vanishes on the next
+# `brew upgrade python@3.14` and every server start fails on import.
+VOICEMODE_TOOL_ROOT ?= /opt/ai-tools
+VOICEMODE_PYTHON ?= 3.14
+fold-install:
+	@echo "Reinstalling voice-mode into $(VOICEMODE_TOOL_ROOT)..."
+	UV_TOOL_DIR=$(VOICEMODE_TOOL_ROOT)/share/uv-tools \
+	UV_TOOL_BIN_DIR=$(VOICEMODE_TOOL_ROOT)/bin \
+	uv tool install --managed-python --python $(VOICEMODE_PYTHON) --force .
 
 # Build Python package
 build-package:
