@@ -28,7 +28,7 @@ from .config import (
     logger
 )
 from .utils import get_event_logger, update_latest_symlinks
-from .audio_devices import resolve_output_device, stream_open, stream_closed
+from .audio_devices import open_output_stream, stream_closed
 
 
 
@@ -119,17 +119,13 @@ class AudioStreamPlayer:
     
     async def start(self):
         """Start the audio stream."""
-        device, device_name = resolve_output_device()
-        stream_open()
-        self.stream = sd.OutputStream(
+        self.stream, device_name = open_output_stream(
             samplerate=self.sample_rate,
             channels=self.channels,
             callback=self._audio_callback,
             blocksize=1024,
             dtype='float32',
-            device=device,
         )
-        self.stream.start()
         logger.debug(f"Audio stream started (device={device_name or 'system default'})")
     
     async def add_chunk(self, chunk: bytes) -> bool:
@@ -276,15 +272,11 @@ async def stream_pcm_audio(
         # OutputStream creation until the header is parsed so the device matches
         # the file's actual rate/channels.
         if not is_wav:
-            device, device_name = resolve_output_device()
-            stream_open()
-            stream = sd.OutputStream(
+            stream, device_name = open_output_stream(
                 samplerate=SAMPLE_RATE,
                 channels=1,
                 dtype='int16',
-                device=device,
             )
-            stream.start()
             logger.info(f"Playback device: {device_name or 'system default'}")
             if event_logger:
                 event_logger.log_event(event_logger.TTS_PLAYBACK_START)
@@ -343,15 +335,11 @@ async def stream_pcm_audio(
                         logger.error(f"Unsupported WAV bits-per-sample: {bits}")
                         return False, metrics
                     logger.info(f"WAV header parsed: {sample_rate}Hz, {channels}ch, 16-bit")
-                    device, device_name = resolve_output_device()
-                    stream_open()
-                    stream = sd.OutputStream(
+                    stream, device_name = open_output_stream(
                         samplerate=sample_rate,
                         channels=channels,
                         dtype='int16',
-                        device=device,
                     )
-                    stream.start()
                     logger.info(f"Playback device: {device_name or 'system default'}")
                     if event_logger:
                         event_logger.log_event(event_logger.TTS_PLAYBACK_START)
@@ -549,15 +537,11 @@ async def stream_with_buffering(
     
     try:
         # Setup sounddevice stream
-        device, device_name = resolve_output_device()
-        stream_open()
-        stream = sd.OutputStream(
+        stream, device_name = open_output_stream(
             samplerate=sample_rate,
             channels=1,
             dtype='float32',
-            device=device,
         )
-        stream.start()
         logger.info(f"Playback device: {device_name or 'system default'}")
         
         # Don't add stream parameter - Kokoro defaults to true, OpenAI doesn't support it

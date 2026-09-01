@@ -161,3 +161,95 @@ def test_stream_count_never_negative(ad):
     mod.stream_closed()
     mod.stream_closed()
     assert mod._open_streams == 0
+
+
+class _FakeStream:
+    """Minimal sd.OutputStream stand-in."""
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.started = False
+
+    def start(self):
+        self.started = True
+
+
+def _stub_output_stream(fake, failures):
+    """Make ``fake.OutputStream`` raise for the first ``failures`` opens.
+
+    Mirrors the real failure: a stale device index is still *found* in the
+    cached enumeration, so resolution succeeds and only the open blows up.
+    """
+    calls = []
+
+    def factory(**kwargs):
+        calls.append(kwargs)
+        if len(calls) <= failures:
+            raise RuntimeError(
+                "Error opening OutputStream: Internal PortAudio error "
+                "[PaErrorCode -9986]")
+        return _FakeStream(**kwargs)
+
+    fake.OutputStream = factory
+    return calls
+
+
+def test_open_output_stream_no_retry_when_open_succeeds(ad, monkeypatch):
+    mod, fake = ad
+    _macos_freeclip_layout(fake)
+    monkeypatch.setenv("VOICEMODE_TTS_PREFERRED_OUTPUT_DEVICES", "HUAWEI FreeClip")
+    calls = _stub_output_stream(fake, failures=0)
+
+    stream, name = mod.open_output_stream(samplerate=24000, channels=1, dtype="int16")
+
+    assert stream.started
+    assert name == "HUAWEI FreeClip 2"
+    assert len(calls) == 1
+    # The happy path must not re-init: doing so clips the start of A2DP playback.
+    assert fake.terminate_calls == 0
+    assert mod._open_streams == 1
+
+
+def test_open_output_stream_refreshes_and_retries_on_stale_device(ad, monkeypatch):
+    mod, fake = ad
+    _macos_freeclip_layout(fake)
+    monkeypatch.setenv("VOICEMODE_TTS_PREFERRED_OUTPUT_DEVICES", "HUAWEI FreeClip")
+    calls = _stub_output_stream(fake, failures=1)
+
+    stream, name = mod.open_output_stream(samplerate=24000, channels=1, dtype="int16")
+
+    assert stream.started
+    assert name == "HUAWEI FreeClip 2"
+    assert len(calls) == 2
+    assert fake.terminate_calls == 1 and fake.initialize_calls == 1
+    # Exactly one count is held, not two: the failed open gave its own back.
+    assert mod._open_streams == 1
+
+
+def test_open_output_stream_gives_back_its_count_when_both_opens_fail(ad, monkeypatch):
+    mod, fake = ad
+    _macos_freeclip_layout(fake)
+    monkeypatch.setenv("VOICEMODE_TTS_PREFERRED_OUTPUT_DEVICES", "HUAWEI FreeClip")
+    calls = _stub_output_stream(fake, failures=2)
+
+    with pytest.raises(RuntimeError):
+        mod.open_output_stream(samplerate=24000, channels=1, dtype="int16")
+
+    assert len(calls) == 2
+    # A leaked count would wedge every later refresh: _refresh_if_idle is a
+    # no-op while any stream is thought to be open.
+    assert mod._open_streams == 0
+
+
+def test_open_output_stream_does_not_refresh_while_another_stream_is_open(ad, monkeypatch):
+    mod, fake = ad
+    _macos_freeclip_layout(fake)
+    monkeypatch.setenv("VOICEMODE_TTS_PREFERRED_OUTPUT_DEVICES", "HUAWEI FreeClip")
+    _stub_output_stream(fake, failures=1)
+    mod.stream_open()  # a concurrent playback holds a live stream
+
+    stream, _ = mod.open_output_stream(samplerate=24000, channels=1, dtype="int16")
+
+    assert stream.started
+    # Retried, but terminating PortAudio would have invalidated the live stream.
+    assert fake.terminate_calls == 0

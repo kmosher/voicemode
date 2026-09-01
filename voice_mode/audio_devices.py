@@ -127,6 +127,52 @@ def resolve_output_device() -> Tuple[Optional[int], Optional[str]]:
         return None, None
 
 
+def open_output_stream(**kwargs):
+    """Open a started ``sd.OutputStream`` on the resolved output device.
+
+    Returns ``(stream, device_name)``; the caller owns the stream and must
+    call ``stream_closed()`` when done, as if it had called ``stream_open()``.
+
+    The retry is the point. ``resolve_output_device`` only re-initializes
+    PortAudio when the preferred device is *missing* from the cached
+    enumeration, which misses the case that actually bites: a Bluetooth device
+    that disconnects and reconnects keeps its name and its index, so the stale
+    snapshot still "finds" it, but the underlying CoreAudio device is gone and
+    opening it fails with paInternalError (-9986). Playback then falls back to
+    afplay, which ignores the device preference entirely — audio silently
+    leaves the earbuds and the only cure is restarting the server.
+
+    So a failed open is treated as evidence the snapshot is stale: refresh,
+    re-resolve, and try once more. The happy path is untouched, which keeps
+    the deliberate no-re-init-when-connected behavior that avoids clipping the
+    start of A2DP playback.
+    """
+    device, device_name = resolve_output_device()
+    stream_open()
+    try:
+        stream = sd.OutputStream(device=device, **kwargs)
+        stream.start()
+        return stream, device_name
+    except Exception as first:
+        stream_closed()
+        logger.warning(
+            "voicemode: opening output device %r failed (%s); refreshing PortAudio "
+            "and retrying once", device_name or "system default", first)
+        with _lock:
+            _refresh_if_idle()
+        device, device_name = resolve_output_device()
+        stream_open()
+        try:
+            stream = sd.OutputStream(device=device, **kwargs)
+            stream.start()
+            logger.info("voicemode: output device recovered after refresh -> %s",
+                        device_name or "system default")
+            return stream, device_name
+        except Exception:
+            stream_closed()
+            raise
+
+
 def _pick_input(devices, excl) -> Tuple[Optional[int], Optional[str]]:
     def allowed(dev) -> bool:
         return dev.get("max_input_channels", 0) > 0 and not any(

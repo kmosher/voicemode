@@ -12,7 +12,7 @@ from typing import Optional
 import numpy as np
 import sounddevice as sd
 
-from .audio_devices import resolve_output_device, stream_open, stream_closed
+from .audio_devices import open_output_stream, stream_closed
 
 logger = logging.getLogger("voicemode.audio_player")
 
@@ -129,19 +129,17 @@ class NonBlockingAudioPlayer:
         # Add end-of-stream marker
         self.audio_queue.put(None)
 
-        # Create and start output stream
+        # Create and start output stream. Cleared first so the except path can
+        # read it as "did the open succeed".
+        self.stream = None
         try:
-            device, device_name = resolve_output_device()
-            stream_open()
-            self.stream = sd.OutputStream(
+            self.stream, device_name = open_output_stream(
                 samplerate=sample_rate,
                 channels=channels,
                 callback=self._audio_callback,
                 blocksize=self.buffer_size,
                 dtype=np.float32,
-                device=device,
             )
-            self.stream.start()
             logger.debug(f"Playback device: {device_name or 'system default'}")
 
             if blocking:
@@ -150,14 +148,15 @@ class NonBlockingAudioPlayer:
         except Exception as e:
             self.playback_error = e
             logger.error(f"Error starting audio playback: {e}")
-            # We called stream_open() above; rebalance the count whether or not
-            # the stream object was created, and close it if it was.
+            # self.stream is only assigned once open_output_stream has returned
+            # a started stream, which is exactly when we hold a count to give
+            # back; a failed open rebalances itself before raising.
             if self.stream is not None:
                 try:
                     self.stream.close()
                 finally:
                     self.stream = None
-            stream_closed()
+                stream_closed()
             raise
 
     def wait(self, timeout: Optional[float] = None):
