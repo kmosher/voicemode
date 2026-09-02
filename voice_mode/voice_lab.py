@@ -41,6 +41,38 @@ _DEFAULT_SAMPLE = (
     "attention right now."
 )
 
+# Standard elicitation sentences, chosen because auditioning a clone on
+# whatever phrase comes to mind compares voices on different sounds each time.
+# SA1/SA2 lead: TIMIT reads them with every one of its 630 speakers precisely
+# to expose dialect variation, which is the axis this registry varies along.
+_SAMPLE_PRESETS = [
+    {"label": "Announce",
+     "text": _DEFAULT_SAMPLE,
+     "note": "The job these voices actually do."},
+    {"label": "TIMIT SA1",
+     "text": "She had your dark suit in greasy wash water all year.",
+     "note": "Built to expose dialect variation; heavy on sibilants and r-colouring."},
+    {"label": "TIMIT SA2",
+     "text": "Don't ask me to carry an oily rag like that.",
+     "note": "The other all-speaker TIMIT sentence: diphthongs and a dark l."},
+    {"label": "Harvard 1",
+     "text": "The birch canoe slid on the smooth planks.",
+     "note": "IEEE list 1 — phonetically balanced, English phoneme frequencies."},
+    {"label": "Harvard 2",
+     "text": "Glue the sheet to the dark blue background.",
+     "note": "IEEE list 1 — consonant clusters and back vowels."},
+    {"label": "Harvard 3",
+     "text": "It's easy to tell the depth of a well.",
+     "note": "IEEE list 1 — front vowels and stops."},
+    {"label": "Rainbow",
+     "text": ("When the sunlight strikes raindrops in the air, they act as a "
+              "prism and form a rainbow."),
+     "note": "Rainbow Passage opening — longer, tests prosody over a full clause."},
+    {"label": "Pangram",
+     "text": "The quick brown fox jumps over the lazy dog.",
+     "note": "Familiar, but a letter pangram — not phonetically balanced."},
+]
+
 
 def _tts_base_url() -> Optional[str]:
     return TTS_BASE_URLS[0] if TTS_BASE_URLS else None
@@ -104,6 +136,7 @@ async def _api_voices(request: Request) -> JSONResponse:
         "pending_reload": pending,
         "pool_size": sum(1 for v in voices if v["in_pool"]),
         "sample_text": _DEFAULT_SAMPLE,
+        "presets": _SAMPLE_PRESETS,
         "tts_url": _tts_base_url(),
     })
 
@@ -238,6 +271,12 @@ _HTML = r"""<!doctype html>
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   .sample { padding: 0 22px 14px; border-bottom: 1px solid var(--line); }
   .stats { color: var(--muted); font-size: 13px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+  .chip { font-size: 12px; padding: 3px 10px; border-radius: 999px;
+          border: 1px solid var(--line); background: var(--panel);
+          color: var(--muted); cursor: pointer; }
+  .chip:hover { border-color: var(--accent); color: var(--ink); }
+  .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
   .banner { margin: 12px 22px 0; padding: 10px 12px; border-radius: 8px;
             border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
   main { padding: 16px 22px 60px; }
@@ -290,6 +329,7 @@ _HTML = r"""<!doctype html>
 </header>
 
 <div class="sample">
+  <div class="chips" id="presets"></div>
   <textarea id="sample" rows="2"></textarea>
   <div class="stats">Click any voice to hear this line. Audio plays in the browser, on whatever output this page is using.</div>
 </div>
@@ -311,6 +351,8 @@ async function load() {
   const data = await r.json();
   VOICES = data.voices;
   if (!$('#sample').value) $('#sample').value = data.sample_text;
+  if (!$('#presets').children.length) renderPresets(data.presets || []);
+  markActivePreset();
   const sel = $('#region');
   if (sel.options.length === 1) {
     for (const region of data.regions) {
@@ -327,6 +369,26 @@ async function load() {
     'the hash pool still reflects the old list until it restarts.';
   $('#stats').textContent = data.pool_size + ' of ' + VOICES.length + ' in the pool';
   render();
+}
+
+function renderPresets(presets) {
+  const box = $('#presets');
+  for (const p of presets) {
+    const b = document.createElement('button');
+    b.className = 'chip';
+    b.textContent = p.label;
+    b.title = p.note + '\n\n' + p.text;
+    b.dataset.text = p.text;
+    b.onclick = () => { $('#sample').value = p.text; markActivePreset(); };
+    box.appendChild(b);
+  }
+}
+
+function markActivePreset() {
+  const current = $('#sample').value.trim();
+  for (const chip of $('#presets').children) {
+    chip.classList.toggle('on', chip.dataset.text === current);
+  }
 }
 
 function render() {
@@ -485,6 +547,7 @@ $('#reload').onclick = async (e) => {
 
 for (const id of ['#region', '#gender', '#pool']) $(id).onchange = render;
 $('#search').oninput = render;
+$('#sample').oninput = markActivePreset;
 load();
 </script>
 </body>
