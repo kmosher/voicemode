@@ -17,11 +17,13 @@ rather than pretending a toggle took effect.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
+import shutil
 import subprocess
 import time
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 from starlette.requests import Request
@@ -35,6 +37,69 @@ logger = logging.getLogger("voicemode")
 
 _SPEECH_SERVICE = "com.voicemode.speech-server"
 _PREVIEW_TIMEOUT = 120.0
+
+# Rendered samples live on /cache: they are bulky, entirely regenerable, and
+# that volume is excluded from Time Machine and APFS snapshots, so a few
+# hundred WAVs cost nothing but disk. Overridable for tests.
+_CACHE_ROOT = os.environ.get("VOICEMODE_LAB_CACHE") or "/cache/voice-lab"
+
+# One synthesis at a time. The audio server holds a single resident model, so
+# parallel requests queue inside it anyway — serializing here keeps the
+# progress count honest and leaves headroom for an interactive preview.
+_gen_lock = asyncio.Lock()
+
+# Progress for the in-flight bulk generation, polled by the page. Only one job
+# runs at a time; starting another supersedes it.
+_job: Dict[str, Any] = {"running": False, "done": 0, "total": 0,
+                        "current": "", "errors": [], "cancel": False}
+
+
+def _cache_key(text: str, model: str) -> str:
+    """Directory name for one (text, model) pair.
+
+    Keying on the text means editing the sample box silently starts a fresh
+    cache rather than serving audio of a different sentence — the failure that
+    would make this feature actively misleading.
+    """
+    digest = hashlib.sha256(f"{model}\x00{text}".encode()).hexdigest()
+    return digest[:16]
+
+
+def _cache_path(text: str, model: str, voice: str) -> str:
+    safe = voice.replace("/", "_")
+    return os.path.join(_CACHE_ROOT, _cache_key(text, model), f"{safe}.wav")
+
+
+def _cached_voices(text: str, model: str) -> set:
+    d = os.path.join(_CACHE_ROOT, _cache_key(text, model))
+    try:
+        return {n[:-4] for n in os.listdir(d) if n.endswith(".wav")}
+    except OSError:
+        return set()
+
+
+async def _synthesize(voice: str, text: str) -> bytes:
+    """One /v1/audio/speech call. Raises RuntimeError with a usable message."""
+    base = _tts_base_url()
+    if not base:
+        raise RuntimeError("no TTS endpoint configured")
+    payload = {"model": _tts_model(), "input": text, "voice": voice,
+               "response_format": "wav"}
+    async with httpx.AsyncClient(timeout=_PREVIEW_TIMEOUT) as client:
+        r = await client.post(f"{base.rstrip('/')}/audio/speech", json=payload)
+    if r.status_code != 200:
+        raise RuntimeError(f"TTS returned {r.status_code}: {r.text[:200]}")
+    return r.content
+
+
+def _store(path: str, audio: bytes) -> None:
+    """Write via a temp file so a crashed render never leaves a short WAV
+    behind that later looks like a valid cache hit."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "wb") as f:
+        f.write(audio)
+    os.replace(tmp, path)
 
 _DEFAULT_SAMPLE = (
     "The deploy finished, all checks are green, and nothing needs your "
@@ -130,6 +195,10 @@ def _pending_pool_changes() -> list[str]:
 async def _api_voices(request: Request) -> JSONResponse:
     voices = await asyncio.to_thread(voice_catalog.list_voices)
     pending = await asyncio.to_thread(_pending_pool_changes)
+    text = request.query_params.get("text") or _DEFAULT_SAMPLE
+    cached = await asyncio.to_thread(_cached_voices, text, _tts_model())
+    for v in voices:
+        v["cached"] = v["id"] in cached
     return JSONResponse({
         "voices": voices,
         "regions": sorted({v["region"] for v in voices}),
@@ -185,23 +254,91 @@ async def _api_preview(request: Request) -> Response:
     if not base:
         return JSONResponse({"error": "no TTS endpoint configured"}, status_code=503)
 
-    payload = {
-        "model": _tts_model(),
-        "input": text,
-        "voice": voice,
-        "response_format": "wav",
-    }
+    path = _cache_path(text, _tts_model(), voice)
     try:
-        async with httpx.AsyncClient(timeout=_PREVIEW_TIMEOUT) as client:
-            response = await client.post(f"{base.rstrip('/')}/audio/speech", json=payload)
-    except httpx.HTTPError as e:
-        return JSONResponse({"error": f"TTS request failed: {e}"}, status_code=502)
-    if response.status_code != 200:
-        return JSONResponse(
-            {"error": f"TTS returned {response.status_code}: {response.text[:200]}"},
-            status_code=502)
-    return Response(response.content, media_type="audio/wav",
-                    headers={"Cache-Control": "no-store"})
+        with open(path, "rb") as f:
+            return Response(f.read(), media_type="audio/wav",
+                            headers={"Cache-Control": "no-store",
+                                     "X-Voice-Lab-Cache": "hit"})
+    except OSError:
+        pass
+
+    try:
+        audio = await _synthesize(voice, text)
+    except (httpx.HTTPError, RuntimeError) as e:
+        return JSONResponse({"error": str(e)}, status_code=502)
+    try:
+        await asyncio.to_thread(_store, path, audio)
+    except OSError as e:
+        # A full or unmounted /cache costs speed, never correctness.
+        logger.warning("voice lab: cannot cache %s (%s)", path, e)
+    return Response(audio, media_type="audio/wav",
+                    headers={"Cache-Control": "no-store",
+                             "X-Voice-Lab-Cache": "miss"})
+
+
+async def _run_job(voices: List[str], text: str) -> None:
+    model = _tts_model()
+    for voice in voices:
+        if _job["cancel"]:
+            break
+        _job["current"] = voice
+        path = _cache_path(text, model, voice)
+        if os.path.exists(path):
+            _job["done"] += 1
+            continue
+        try:
+            async with _gen_lock:
+                audio = await _synthesize(voice, text)
+            await asyncio.to_thread(_store, path, audio)
+        except Exception as e:
+            _job["errors"].append({"voice": voice, "error": str(e)})
+        _job["done"] += 1
+    _job["running"] = False
+    _job["current"] = ""
+
+
+async def _api_generate(request: Request) -> JSONResponse:
+    """Pre-render the sample line for a set of voices into the cache.
+
+    Runs as a background task so the page can poll progress; auditioning a
+    voice already rendered then costs a disk read instead of a model call,
+    which is the difference between comparing voices and waiting on them.
+    """
+    if _job["running"]:
+        return JSONResponse({"error": "a generation is already running"},
+                            status_code=409)
+    body = await request.json()
+    text = str(body.get("text") or "").strip() or _DEFAULT_SAMPLE
+    voices = [str(v) for v in (body.get("voices") or [])]
+    if not voices:
+        return JSONResponse({"error": "no voices given"}, status_code=400)
+
+    known = {v["id"] for v in await asyncio.to_thread(voice_catalog.list_voices)}
+    unknown = [v for v in voices if v not in known]
+    if unknown:
+        return JSONResponse({"error": f"unknown voices: {', '.join(unknown[:5])}"},
+                            status_code=400)
+
+    _job.update({"running": True, "done": 0, "total": len(voices),
+                 "current": "", "errors": [], "cancel": False})
+    asyncio.create_task(_run_job(voices, text))
+    return JSONResponse({"started": len(voices)})
+
+
+async def _api_generate_status(request: Request) -> JSONResponse:
+    return JSONResponse(dict(_job))
+
+
+async def _api_generate_cancel(request: Request) -> JSONResponse:
+    _job["cancel"] = True
+    return JSONResponse({"cancelling": True})
+
+
+async def _api_cache_clear(request: Request) -> JSONResponse:
+    """Drop every rendered sample. Cheap to undo — it all regenerates."""
+    await asyncio.to_thread(shutil.rmtree, _CACHE_ROOT, True)
+    return JSONResponse({"cleared": True})
 
 
 async def _api_reload(request: Request) -> JSONResponse:
@@ -234,6 +371,10 @@ def lab_routes() -> list[Route]:
         Route("/lab/api/voices/{voice_id}/pool", _api_set_pool, methods=["POST"]),
         Route("/lab/api/voices/{voice_id}/labels", _api_set_labels, methods=["POST"]),
         Route("/lab/api/preview", _api_preview, methods=["POST"]),
+        Route("/lab/api/generate", _api_generate, methods=["POST"]),
+        Route("/lab/api/generate/status", _api_generate_status, methods=["GET"]),
+        Route("/lab/api/generate/cancel", _api_generate_cancel, methods=["POST"]),
+        Route("/lab/api/cache", _api_cache_clear, methods=["DELETE"]),
         Route("/lab/api/reload", _api_reload, methods=["POST"]),
     ]
 
@@ -303,6 +444,14 @@ _HTML = r"""<!doctype html>
   .stars .on { color: var(--accent); }
   .note { width: 100%; font-size: 12px; }
   .err { color: var(--off); font-size: 12px; }
+  .gen { margin-top: 8px; gap: 8px; }
+  .bar { height: 4px; background: var(--line); border-radius: 2px;
+         margin-top: 8px; overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: var(--accent);
+           transition: width .2s; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--line);
+         flex: 0 0 auto; }
+  .dot.ready { background: var(--ok); }
   .playing { animation: pulse 1s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: .45; } }
 </style>
@@ -331,7 +480,13 @@ _HTML = r"""<!doctype html>
 <div class="sample">
   <div class="chips" id="presets"></div>
   <textarea id="sample" rows="2"></textarea>
-  <div class="stats">Click any voice to hear this line. Audio plays in the browser, on whatever output this page is using.</div>
+  <div class="row gen">
+    <button id="gen" class="primary">Generate shown</button>
+    <button id="cancel" hidden>Cancel</button>
+    <button id="clear">Clear cache</button>
+    <span class="stats" id="genstat">Click any voice to hear this line. Audio plays in the browser, on whatever output this page is using.</span>
+  </div>
+  <div class="bar" id="bar" hidden><i></i></div>
 </div>
 
 <div id="banner" class="banner" hidden>
@@ -346,8 +501,11 @@ const $ = (s) => document.querySelector(s);
 let VOICES = [];
 let audio = null;
 
+let SHOWN = [];
+
 async function load() {
-  const r = await fetch('lab/api/voices');
+  const text = encodeURIComponent($('#sample') ? $('#sample').value : '');
+  const r = await fetch('lab/api/voices?text=' + text);
   const data = await r.json();
   VOICES = data.voices;
   if (!$('#sample').value) $('#sample').value = data.sample_text;
@@ -379,7 +537,7 @@ function renderPresets(presets) {
     b.textContent = p.label;
     b.title = p.note + '\n\n' + p.text;
     b.dataset.text = p.text;
-    b.onclick = () => { $('#sample').value = p.text; markActivePreset(); };
+    b.onclick = () => { $('#sample').value = p.text; markActivePreset(); load(); };
     box.appendChild(b);
   }
 }
@@ -405,6 +563,8 @@ function render() {
     if (!byRegion.has(v.region)) byRegion.set(v.region, []);
     byRegion.get(v.region).push(v);
   }
+  SHOWN = shown.map(v => v.id);
+  $('#gen').textContent = 'Generate shown (' + shown.filter(v => !v.cached).length + ')';
   const list = $('#list');
   list.textContent = '';
   for (const [name, voices] of [...byRegion].sort((a, b) => a[0].localeCompare(b[0]))) {
@@ -429,6 +589,9 @@ function card(v) {
   const id = document.createElement('span');
   id.className = 'vid';
   id.textContent = v.id;
+  const dot = document.createElement('span');
+  dot.className = 'dot' + (v.cached ? ' ready' : '');
+  dot.title = v.cached ? 'rendered — plays instantly' : 'not rendered yet';
   const tags = document.createElement('span');
   tags.className = 'tags';
   for (const [text, guess] of [[v.gender, v.gender_inferred]]) {
@@ -438,7 +601,7 @@ function card(v) {
     t.title = guess ? 'inferred from the id' : 'set by you';
     tags.appendChild(t);
   }
-  top.append(id, tags);
+  top.append(dot, id, tags);
 
   const actions = document.createElement('div');
   actions.className = 'row';
@@ -531,6 +694,49 @@ async function setLabels(v, fields) {
   return r;
 }
 
+$('#gen').onclick = async () => {
+  const r = await fetch('lab/api/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: $('#sample').value, voices: SHOWN }),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    alert('Generate failed: ' + (e.error || r.statusText));
+    return;
+  }
+  pollJob();
+};
+
+$('#cancel').onclick = () => fetch('lab/api/generate/cancel', { method: 'POST' });
+
+$('#clear').onclick = async () => {
+  if (!confirm('Delete every rendered sample? They regenerate on demand.')) return;
+  await fetch('lab/api/cache', { method: 'DELETE' });
+  load();
+};
+
+async function pollJob() {
+  const j = await (await fetch('lab/api/generate/status')).json();
+  const pct = j.total ? Math.round((j.done / j.total) * 100) : 0;
+  $('#bar').hidden = !j.running;
+  $('#bar').firstElementChild.style.width = pct + '%';
+  $('#cancel').hidden = !j.running;
+  $('#gen').disabled = j.running;
+  if (j.running) {
+    $('#genstat').textContent =
+      'Rendering ' + j.done + ' of ' + j.total + ' — ' + (j.current || '…');
+    setTimeout(pollJob, 700);
+  } else {
+    const failed = (j.errors || []).length;
+    $('#genstat').textContent = j.total
+      ? 'Rendered ' + (j.total - failed) + ' of ' + j.total +
+        (failed ? ' — ' + failed + ' failed: ' + j.errors.map(e => e.voice).join(', ') : '')
+      : '';
+    load();
+  }
+}
+
 $('#reload').onclick = async (e) => {
   e.target.disabled = true;
   e.target.textContent = 'Reloading…';
@@ -547,7 +753,14 @@ $('#reload').onclick = async (e) => {
 
 for (const id of ['#region', '#gender', '#pool']) $(id).onchange = render;
 $('#search').oninput = render;
-$('#sample').oninput = markActivePreset;
+let sampleTimer = null;
+$('#sample').oninput = () => {
+  markActivePreset();
+  // The cache is keyed by text, so a new sentence means a different set of
+  // rendered voices; re-ask rather than leaving stale dots on screen.
+  clearTimeout(sampleTimer);
+  sampleTimer = setTimeout(load, 400);
+};
 load();
 </script>
 </body>
