@@ -89,3 +89,44 @@ def test_cached_voices_ignores_non_wav_files(cache):
     open(os.path.join(d, "notes.txt"), "w").close()
     open(os.path.join(d, "b.wav.tmp"), "w").close()
     assert vl._cached_voices("one", "m") == {"a"}
+
+
+def test_engine_is_part_of_the_cache_key(cache):
+    # The lab exists to compare engines; a hit from one must never answer for
+    # the other.
+    assert vl._cache_key("hi", "m", "f5") != vl._cache_key("hi", "m", "voxcpm2")
+    vl._store(vl._cache_path("hi", "m", "v1", "f5"), b"f5")
+    assert vl._cached_voices("hi", "m", "f5") == {"v1"}
+    assert vl._cached_voices("hi", "m", "voxcpm2") == set()
+
+
+def test_f5_payload_passes_the_bare_registry_id(cache):
+    p = vl._engine_payload("f5", "ed_irish_m", "hello")
+    assert p["voice"] == "ed_irish_m"
+    assert "clone_ref" not in p
+
+
+def test_voxcpm2_payload_carries_the_reference_explicitly(tmp_path, monkeypatch):
+    monkeypatch.setenv("VOICEMODE_VOICES_DIR", str(tmp_path))
+    d = tmp_path / "ed_irish_m"
+    d.mkdir()
+    (d / "ref.wav").write_bytes(b"RIFF")
+    (d / "ref.txt").write_text("the reference transcript\n")
+
+    p = vl._engine_payload("voxcpm2", "ed_irish_m", "hello")
+    # Without an explicit clone_ref, voice=voxcpm2 renders the model's default
+    # speaker instead of this clone — the registry lookup is on the F5 path.
+    assert p["voice"] == "voxcpm2"
+    assert p["clone_ref"] == str(d / "ref.wav")
+    assert p["clone_ref_text"] == "the reference transcript"
+
+
+def test_voxcpm2_payload_omits_ref_text_when_unreadable(tmp_path, monkeypatch):
+    monkeypatch.setenv("VOICEMODE_VOICES_DIR", str(tmp_path))
+    d = tmp_path / "v1"
+    d.mkdir()
+    (d / "ref.wav").write_bytes(b"RIFF")
+    # Audio-only conditioning is lower fidelity but still renders; sending an
+    # empty transcript would be worse than sending none.
+    p = vl._engine_payload("voxcpm2", "v1", "hello")
+    assert "clone_ref_text" not in p

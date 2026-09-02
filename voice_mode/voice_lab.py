@@ -54,37 +54,83 @@ _job: Dict[str, Any] = {"running": False, "done": 0, "total": 0,
                         "current": "", "errors": [], "cancel": False}
 
 
-def _cache_key(text: str, model: str) -> str:
-    """Directory name for one (text, model) pair.
+# The engines reachable through speech-swift's one /v1/audio/speech route.
+# It picks the engine from the *shape* of the request, not a field of its own:
+# a bare registry id renders on F5, while `voice=voxcpm2` plus an explicit
+# clone_ref renders that same reference on VoxCPM2. So an "engine" here is a
+# payload builder, and adding one that lives behind a different endpoint means
+# giving it a `url` — not restructuring this.
+_ENGINES: Dict[str, Dict[str, Any]] = {
+    "f5": {
+        "label": "F5-TTS",
+        "note": "24 kHz. speech-swift's default for registry voices — fastest.",
+    },
+    "voxcpm2": {
+        "label": "VoxCPM2",
+        "note": "48 kHz. Roughly 2-4x slower than F5; better English WER.",
+    },
+}
+_DEFAULT_ENGINE = "f5"
+
+
+def _engine_payload(engine: str, voice: str, text: str) -> Dict[str, Any]:
+    """The request body that renders `voice` on `engine`.
+
+    VoxCPM2 needs the reference passed explicitly: the registry lookup that
+    resolves a bare id lives on the F5 path, so asking for `voice=voxcpm2`
+    alone would render the model's default speaker rather than this clone.
+    """
+    payload = {"model": _tts_model(), "input": text, "response_format": "wav"}
+    if engine == "voxcpm2":
+        entry_dir = os.path.join(voice_catalog.voices_dir(), voice)
+        ref_wav = os.path.join(entry_dir, "ref.wav")
+        try:
+            with open(os.path.join(entry_dir, "ref.txt")) as f:
+                ref_text = f.read().strip()
+        except OSError:
+            ref_text = ""
+        payload.update({"voice": "voxcpm2", "clone_ref": ref_wav})
+        if ref_text:
+            payload["clone_ref_text"] = ref_text
+        return payload
+    payload["voice"] = voice
+    return payload
+
+
+def _cache_key(text: str, model: str, engine: str = _DEFAULT_ENGINE) -> str:
+    """Directory name for one (engine, model, text) triple.
 
     Keying on the text means editing the sample box silently starts a fresh
     cache rather than serving audio of a different sentence — the failure that
-    would make this feature actively misleading.
+    would make this feature actively misleading. Engine is in the key for the
+    same reason: comparing two engines is the whole point, so one must never
+    answer with the other's render.
     """
-    digest = hashlib.sha256(f"{model}\x00{text}".encode()).hexdigest()
+    digest = hashlib.sha256(f"{engine}\x00{model}\x00{text}".encode()).hexdigest()
     return digest[:16]
 
 
-def _cache_path(text: str, model: str, voice: str) -> str:
+def _cache_path(text: str, model: str, voice: str,
+                engine: str = _DEFAULT_ENGINE) -> str:
     safe = voice.replace("/", "_")
-    return os.path.join(_CACHE_ROOT, _cache_key(text, model), f"{safe}.wav")
+    return os.path.join(_CACHE_ROOT, _cache_key(text, model, engine), f"{safe}.wav")
 
 
-def _cached_voices(text: str, model: str) -> set:
-    d = os.path.join(_CACHE_ROOT, _cache_key(text, model))
+def _cached_voices(text: str, model: str, engine: str = _DEFAULT_ENGINE) -> set:
+    d = os.path.join(_CACHE_ROOT, _cache_key(text, model, engine))
     try:
         return {n[:-4] for n in os.listdir(d) if n.endswith(".wav")}
     except OSError:
         return set()
 
 
-async def _synthesize(voice: str, text: str) -> bytes:
+async def _synthesize(voice: str, text: str,
+                      engine: str = _DEFAULT_ENGINE) -> bytes:
     """One /v1/audio/speech call. Raises RuntimeError with a usable message."""
     base = _tts_base_url()
     if not base:
         raise RuntimeError("no TTS endpoint configured")
-    payload = {"model": _tts_model(), "input": text, "voice": voice,
-               "response_format": "wav"}
+    payload = _engine_payload(engine, voice, text)
     async with httpx.AsyncClient(timeout=_PREVIEW_TIMEOUT) as client:
         r = await client.post(f"{base.rstrip('/')}/audio/speech", json=payload)
     if r.status_code != 200:
@@ -196,7 +242,10 @@ async def _api_voices(request: Request) -> JSONResponse:
     voices = await asyncio.to_thread(voice_catalog.list_voices)
     pending = await asyncio.to_thread(_pending_pool_changes)
     text = request.query_params.get("text") or _DEFAULT_SAMPLE
-    cached = await asyncio.to_thread(_cached_voices, text, _tts_model())
+    engine = request.query_params.get("engine") or _DEFAULT_ENGINE
+    if engine not in _ENGINES:
+        engine = _DEFAULT_ENGINE
+    cached = await asyncio.to_thread(_cached_voices, text, _tts_model(), engine)
     for v in voices:
         v["cached"] = v["id"] in cached
     return JSONResponse({
@@ -206,6 +255,8 @@ async def _api_voices(request: Request) -> JSONResponse:
         "pool_size": sum(1 for v in voices if v["in_pool"]),
         "sample_text": _DEFAULT_SAMPLE,
         "presets": _SAMPLE_PRESETS,
+        "engines": [dict(v, id=k) for k, v in _ENGINES.items()],
+        "engine": engine,
         "tts_url": _tts_base_url(),
     })
 
@@ -248,13 +299,16 @@ async def _api_preview(request: Request) -> Response:
     body = await request.json()
     voice = str(body.get("voice") or "").strip()
     text = str(body.get("text") or "").strip() or _DEFAULT_SAMPLE
+    engine = str(body.get("engine") or _DEFAULT_ENGINE)
     if not voice:
         return JSONResponse({"error": "voice is required"}, status_code=400)
+    if engine not in _ENGINES:
+        return JSONResponse({"error": f"unknown engine: {engine}"}, status_code=400)
     base = _tts_base_url()
     if not base:
         return JSONResponse({"error": "no TTS endpoint configured"}, status_code=503)
 
-    path = _cache_path(text, _tts_model(), voice)
+    path = _cache_path(text, _tts_model(), voice, engine)
     try:
         with open(path, "rb") as f:
             return Response(f.read(), media_type="audio/wav",
@@ -264,7 +318,7 @@ async def _api_preview(request: Request) -> Response:
         pass
 
     try:
-        audio = await _synthesize(voice, text)
+        audio = await _synthesize(voice, text, engine)
     except (httpx.HTTPError, RuntimeError) as e:
         return JSONResponse({"error": str(e)}, status_code=502)
     try:
@@ -277,19 +331,19 @@ async def _api_preview(request: Request) -> Response:
                              "X-Voice-Lab-Cache": "miss"})
 
 
-async def _run_job(voices: List[str], text: str) -> None:
+async def _run_job(voices: List[str], text: str, engine: str) -> None:
     model = _tts_model()
     for voice in voices:
         if _job["cancel"]:
             break
         _job["current"] = voice
-        path = _cache_path(text, model, voice)
+        path = _cache_path(text, model, voice, engine)
         if os.path.exists(path):
             _job["done"] += 1
             continue
         try:
             async with _gen_lock:
-                audio = await _synthesize(voice, text)
+                audio = await _synthesize(voice, text, engine)
             await asyncio.to_thread(_store, path, audio)
         except Exception as e:
             _job["errors"].append({"voice": voice, "error": str(e)})
@@ -310,6 +364,9 @@ async def _api_generate(request: Request) -> JSONResponse:
                             status_code=409)
     body = await request.json()
     text = str(body.get("text") or "").strip() or _DEFAULT_SAMPLE
+    engine = str(body.get("engine") or _DEFAULT_ENGINE)
+    if engine not in _ENGINES:
+        return JSONResponse({"error": f"unknown engine: {engine}"}, status_code=400)
     voices = [str(v) for v in (body.get("voices") or [])]
     if not voices:
         return JSONResponse({"error": "no voices given"}, status_code=400)
@@ -322,7 +379,7 @@ async def _api_generate(request: Request) -> JSONResponse:
 
     _job.update({"running": True, "done": 0, "total": len(voices),
                  "current": "", "errors": [], "cancel": False})
-    asyncio.create_task(_run_job(voices, text))
+    asyncio.create_task(_run_job(voices, text, engine))
     return JSONResponse({"started": len(voices)})
 
 
@@ -481,6 +538,7 @@ _HTML = r"""<!doctype html>
   <div class="chips" id="presets"></div>
   <textarea id="sample" rows="2"></textarea>
   <div class="row gen">
+    <select id="engine" title="Which TTS engine renders these samples"></select>
     <button id="gen" class="primary">Generate shown</button>
     <button id="cancel" hidden>Cancel</button>
     <button id="clear">Clear cache</button>
@@ -505,10 +563,18 @@ let SHOWN = [];
 
 async function load() {
   const text = encodeURIComponent($('#sample') ? $('#sample').value : '');
-  const r = await fetch('lab/api/voices?text=' + text);
+  const r = await fetch('lab/api/voices?text=' + text + '&engine=' + engineId());
   const data = await r.json();
   VOICES = data.voices;
   if (!$('#sample').value) $('#sample').value = data.sample_text;
+  if (!$('#engine').children.length) {
+    for (const e of data.engines || []) {
+      const o = document.createElement('option');
+      o.value = e.id; o.textContent = e.label; o.title = e.note;
+      $('#engine').appendChild(o);
+    }
+    $('#engine').value = data.engine;
+  }
   if (!$('#presets').children.length) renderPresets(data.presets || []);
   markActivePreset();
   const sel = $('#region');
@@ -528,6 +594,8 @@ async function load() {
   $('#stats').textContent = data.pool_size + ' of ' + VOICES.length + ' in the pool';
   render();
 }
+
+function engineId() { return $('#engine').value || 'f5'; }
 
 function renderPresets(presets) {
   const box = $('#presets');
@@ -658,7 +726,7 @@ async function preview(id, btn) {
     const r = await fetch('lab/api/preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ voice: id, text: $('#sample').value }),
+      body: JSON.stringify({ voice: id, text: $('#sample').value, engine: engineId() }),
     });
     if (!r.ok) {
       const e = await r.json().catch(() => ({ error: r.statusText }));
@@ -705,7 +773,7 @@ $('#gen').onclick = async () => {
   const r = await fetch('lab/api/generate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text: $('#sample').value, voices: SHOWN }),
+    body: JSON.stringify({ text: $('#sample').value, voices: SHOWN, engine: engineId() }),
   });
   if (!r.ok) {
     const e = await r.json().catch(() => ({}));
@@ -759,6 +827,9 @@ $('#reload').onclick = async (e) => {
 };
 
 for (const id of ['#region', '#gender', '#pool']) $(id).onchange = render;
+// Engine changes the cache key, so the rendered set differs — reload rather
+// than re-filtering what's already on screen.
+$('#engine').onchange = load;
 $('#search').oninput = render;
 let sampleTimer = null;
 $('#sample').oninput = () => {
