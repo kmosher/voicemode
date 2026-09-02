@@ -54,6 +54,15 @@ _job: Dict[str, Any] = {"running": False, "done": 0, "total": 0,
                         "current": "", "errors": [], "cancel": False}
 
 
+# Sidecars, each serving models speech-swift does not: MLX ones on 8894,
+# PyTorch/MPS ones on 8895. Both are lazy — a process costs nothing until a
+# request makes it load a model, which is why having them listed here is not
+# the same as having six models resident.
+_MLX_SIDECAR = os.environ.get("VOICEMODE_LAB_MLX_SIDECAR",
+                              "http://127.0.0.1:8894/v1")
+_TORCH_SIDECAR = os.environ.get("VOICEMODE_LAB_TORCH_SIDECAR",
+                                "http://127.0.0.1:8895/v1")
+
 # The engines reachable through speech-swift's one /v1/audio/speech route.
 # It picks the engine from the *shape* of the request, not a field of its own:
 # a bare registry id renders on F5, while `voice=voxcpm2` plus an explicit
@@ -72,9 +81,26 @@ _ENGINES: Dict[str, Dict[str, Any]] = {
     "fish-s2-pro": {
         "label": "Fish S2 Pro",
         "note": "44.1 kHz via the mlx-speech sidecar. Supports [emotion] tags inline.",
-        "url": os.environ.get("VOICEMODE_LAB_SIDECAR_URL",
-                              "http://127.0.0.1:8894/v1"),
+        "url": _MLX_SIDECAR,
         "model": "fish-s2-pro",
+    },
+    "zipvoice-distill": {
+        "label": "ZipVoice-distill",
+        "note": "24 kHz, 123M params, 8-step. RTF ~0.2-0.4 — the fastest here.",
+        "url": _TORCH_SIDECAR,
+        "model": "zipvoice-distill",
+    },
+    "zipvoice": {
+        "label": "ZipVoice",
+        "note": "24 kHz, 16-step. Slower to warm up than the distilled variant.",
+        "url": _TORCH_SIDECAR,
+        "model": "zipvoice",
+    },
+    "audio8": {
+        "label": "Audio8 0.1B",
+        "note": "44.1 kHz. Never beats real-time (RTF ~1.4) despite the size.",
+        "url": _TORCH_SIDECAR,
+        "model": "audio8",
     },
 }
 _DEFAULT_ENGINE = "f5"
@@ -271,6 +297,32 @@ def _pending_pool_changes() -> list[str]:
     return pending
 
 
+async def _engine_reachable() -> Dict[str, bool]:
+    """Which engines can actually answer right now.
+
+    Sidecars get started and stopped by hand — they hold gigabytes once a
+    model loads — so an engine being listed says nothing about it being up.
+    Without this the picker offers six engines and three of them fail with a
+    connection error the page can only render as "preview failed".
+    """
+    urls = {spec["url"] for spec in _ENGINES.values() if spec.get("url")}
+
+    async def probe(url: str) -> tuple[str, bool]:
+        health = url.rsplit("/v1", 1)[0] + "/health"
+        try:
+            async with httpx.AsyncClient(timeout=1.0) as client:
+                r = await client.get(health)
+            return url, r.status_code == 200
+        except httpx.HTTPError:
+            return url, False
+
+    results = dict(await asyncio.gather(*(probe(u) for u in urls))) if urls else {}
+    # An engine without its own URL rides on speech-swift, which serves the
+    # whole lab; if that is down nothing works and the failure is self-evident.
+    return {name: results.get(spec.get("url"), True)
+            for name, spec in _ENGINES.items()}
+
+
 async def _api_voices(request: Request) -> JSONResponse:
     voices = await asyncio.to_thread(voice_catalog.list_voices)
     pending = await asyncio.to_thread(_pending_pool_changes)
@@ -279,6 +331,7 @@ async def _api_voices(request: Request) -> JSONResponse:
     if engine not in _ENGINES:
         engine = _DEFAULT_ENGINE
     cached = await asyncio.to_thread(_cached_voices, text, _tts_model(), engine)
+    up = await _engine_reachable()
     for v in voices:
         v["cached"] = v["id"] in cached
     return JSONResponse({
@@ -288,7 +341,8 @@ async def _api_voices(request: Request) -> JSONResponse:
         "pool_size": sum(1 for v in voices if v["in_pool"]),
         "sample_text": _DEFAULT_SAMPLE,
         "presets": _SAMPLE_PRESETS,
-        "engines": [dict(v, id=k) for k, v in _ENGINES.items()],
+        "engines": [dict(v, id=k, up=up.get(k, True))
+                    for k, v in _ENGINES.items()],
         "engine": engine,
         "tts_url": _tts_base_url(),
     })
@@ -610,7 +664,10 @@ async function load() {
   if (!$('#engine').children.length) {
     for (const e of data.engines || []) {
       const o = document.createElement('option');
-      o.value = e.id; o.textContent = e.label; o.title = e.note;
+      o.value = e.id;
+      o.textContent = e.label + (e.up ? '' : ' (sidecar down)');
+      o.title = e.note + (e.up ? '' : '\n\nIts sidecar is not running.');
+      o.disabled = !e.up;
       $('#engine').appendChild(o);
     }
     $('#engine').value = data.engine;

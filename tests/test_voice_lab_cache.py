@@ -153,3 +153,20 @@ def test_sidecar_payload_is_always_a_clone_request(tmp_path, monkeypatch):
     assert p["model"] == "fish-s2-pro"
     assert p["clone_ref"] == str(d / "ref.wav")
     assert p["clone_ref_text"] == "reference transcript"
+
+
+def test_every_declared_engine_has_a_reachable_shape(cache):
+    # A typo in a sidecar URL would surface as "preview failed" with no clue,
+    # so assert the shape the health probe and payload builder both rely on.
+    for name, spec in vl._ENGINES.items():
+        assert spec.get("label") and spec.get("note"), name
+        if "url" in spec:
+            assert spec["url"].endswith("/v1"), name
+            assert spec.get("model"), f"{name} needs a model for its sidecar"
+
+
+def test_sidecar_engines_are_keyed_apart_in_the_cache(cache):
+    # Three engines share the torch sidecar; only `engine` distinguishes them.
+    keys = {vl._cache_key("t", "m", e)
+            for e in ("zipvoice", "zipvoice-distill", "audio8")}
+    assert len(keys) == 3
