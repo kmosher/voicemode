@@ -590,6 +590,14 @@ _HTML = r"""<!doctype html>
 const $ = (s) => document.querySelector(s);
 let VOICES = [];
 let audio = null;
+let audioUrl = null;
+
+// An object URL pins its Blob for the life of the document, so auditioning a
+// few dozen voices without revoking would accumulate every clip in the tab.
+function releaseAudio() {
+  if (audio) { audio.pause(); audio = null; }
+  if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = null; }
+}
 
 let SHOWN = [];
 
@@ -751,7 +759,7 @@ function drawStars(el, n) {
 }
 
 async function preview(id, btn) {
-  if (audio) { audio.pause(); audio = null; }
+  releaseAudio();
   btn.classList.add('playing');
   btn.textContent = '… synthesizing';
   try {
@@ -764,10 +772,16 @@ async function preview(id, btn) {
       const e = await r.json().catch(() => ({ error: r.statusText }));
       throw new Error(e.error || r.statusText);
     }
-    audio = new Audio(URL.createObjectURL(await r.blob()));
+    audioUrl = URL.createObjectURL(await r.blob());
+    audio = new Audio(audioUrl);
     btn.textContent = '■ Playing';
-    audio.onended = () => { btn.textContent = '▶ Play'; btn.classList.remove('playing'); };
-    audio.onerror = () => { btn.textContent = '▶ Play'; btn.classList.remove('playing'); };
+    const done = () => {
+      btn.textContent = '▶ Play';
+      btn.classList.remove('playing');
+      releaseAudio();
+    };
+    audio.onended = done;
+    audio.onerror = done;
     // Not awaited: Chrome leaves play() pending forever in a background tab,
     // and a button frozen on a stale label is worse than one that moves on.
     audio.play().catch(e => {
