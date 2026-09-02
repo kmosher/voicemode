@@ -665,9 +665,16 @@ async function preview(id, btn) {
       throw new Error(e.error || r.statusText);
     }
     audio = new Audio(URL.createObjectURL(await r.blob()));
-    audio.onended = () => { btn.textContent = '▶ Play'; btn.classList.remove('playing'); };
-    await audio.play();
     btn.textContent = '■ Playing';
+    audio.onended = () => { btn.textContent = '▶ Play'; btn.classList.remove('playing'); };
+    audio.onerror = () => { btn.textContent = '▶ Play'; btn.classList.remove('playing'); };
+    // Not awaited: Chrome leaves play() pending forever in a background tab,
+    // and a button frozen on a stale label is worse than one that moves on.
+    audio.play().catch(e => {
+      btn.textContent = '▶ Play';
+      btn.classList.remove('playing');
+      console.warn('voice lab: playback blocked', e);
+    });
   } catch (e) {
     btn.textContent = '▶ Play';
     btn.classList.remove('playing');
