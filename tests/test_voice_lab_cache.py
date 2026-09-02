@@ -130,3 +130,26 @@ def test_voxcpm2_payload_omits_ref_text_when_unreadable(tmp_path, monkeypatch):
     # empty transcript would be worse than sending none.
     p = vl._engine_payload("voxcpm2", "v1", "hello")
     assert "clone_ref_text" not in p
+
+
+def test_sidecar_engine_uses_its_own_url_and_model(cache, monkeypatch):
+    monkeypatch.setattr(vl, "_tts_base_url", lambda: "http://speechswift/v1")
+    assert vl._engine_url("f5") == "http://speechswift/v1"
+    assert vl._engine_url("fish-s2-pro") == vl._ENGINES["fish-s2-pro"]["url"]
+    # An unknown engine must not silently fall through to a sidecar's URL.
+    assert vl._engine_url("nope") == "http://speechswift/v1"
+
+
+def test_sidecar_payload_is_always_a_clone_request(tmp_path, monkeypatch):
+    monkeypatch.setenv("VOICEMODE_VOICES_DIR", str(tmp_path))
+    d = tmp_path / "ed_irish_m"
+    d.mkdir()
+    (d / "ref.wav").write_bytes(b"RIFF")
+    (d / "ref.txt").write_text("reference transcript")
+
+    p = vl._engine_payload("fish-s2-pro", "ed_irish_m", "hello")
+    # Sidecar models have no preset speakers, so the reference is the only way
+    # to reach this voice at all.
+    assert p["model"] == "fish-s2-pro"
+    assert p["clone_ref"] == str(d / "ref.wav")
+    assert p["clone_ref_text"] == "reference transcript"

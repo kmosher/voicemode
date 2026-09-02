@@ -69,8 +69,25 @@ _ENGINES: Dict[str, Dict[str, Any]] = {
         "label": "VoxCPM2",
         "note": "48 kHz. Roughly 2-4x slower than F5; better English WER.",
     },
+    "fish-s2-pro": {
+        "label": "Fish S2 Pro",
+        "note": "44.1 kHz via the mlx-speech sidecar. Supports [emotion] tags inline.",
+        "url": os.environ.get("VOICEMODE_LAB_SIDECAR_URL",
+                              "http://127.0.0.1:8894/v1"),
+        "model": "fish-s2-pro",
+    },
 }
 _DEFAULT_ENGINE = "f5"
+
+
+def _engine_url(engine: str) -> Optional[str]:
+    """Where this engine's /audio/speech lives — its own, or the default TTS.
+
+    An engine with no `url` is one speech-swift already serves; anything else
+    names the sidecar it lives behind, which is what makes adding a model a
+    table entry rather than a code change.
+    """
+    return _ENGINES.get(engine, {}).get("url") or _tts_base_url()
 
 
 def _engine_payload(engine: str, voice: str, text: str) -> Dict[str, Any]:
@@ -80,7 +97,23 @@ def _engine_payload(engine: str, voice: str, text: str) -> Dict[str, Any]:
     resolves a bare id lives on the F5 path, so asking for `voice=voxcpm2`
     alone would render the model's default speaker rather than this clone.
     """
-    payload = {"model": _tts_model(), "input": text, "response_format": "wav"}
+    spec = _ENGINES.get(engine, {})
+    payload = {"model": spec.get("model") or _tts_model(),
+               "input": text, "response_format": "wav"}
+    if spec.get("url"):
+        # Sidecar engines clone from a reference rather than naming a preset
+        # speaker, so every voice is a clone request.
+        entry_dir = os.path.join(voice_catalog.voices_dir(), voice)
+        payload["clone_ref"] = os.path.join(entry_dir, "ref.wav")
+        try:
+            with open(os.path.join(entry_dir, "ref.txt")) as f:
+                ref_text = f.read().strip()
+            if ref_text:
+                payload["clone_ref_text"] = ref_text
+        except OSError:
+            pass
+        payload["voice"] = voice
+        return payload
     if engine == "voxcpm2":
         entry_dir = os.path.join(voice_catalog.voices_dir(), voice)
         ref_wav = os.path.join(entry_dir, "ref.wav")
@@ -127,7 +160,7 @@ def _cached_voices(text: str, model: str, engine: str = _DEFAULT_ENGINE) -> set:
 async def _synthesize(voice: str, text: str,
                       engine: str = _DEFAULT_ENGINE) -> bytes:
     """One /v1/audio/speech call. Raises RuntimeError with a usable message."""
-    base = _tts_base_url()
+    base = _engine_url(engine)
     if not base:
         raise RuntimeError("no TTS endpoint configured")
     payload = _engine_payload(engine, voice, text)
@@ -304,8 +337,7 @@ async def _api_preview(request: Request) -> Response:
         return JSONResponse({"error": "voice is required"}, status_code=400)
     if engine not in _ENGINES:
         return JSONResponse({"error": f"unknown engine: {engine}"}, status_code=400)
-    base = _tts_base_url()
-    if not base:
+    if not _engine_url(engine):
         return JSONResponse({"error": "no TTS endpoint configured"}, status_code=503)
 
     path = _cache_path(text, _tts_model(), voice, engine)
