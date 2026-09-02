@@ -2303,11 +2303,23 @@ def serve(host: str, port: int, transport: str, log_level: str, allow_anthropic:
     click.echo(click.style("Legacy (mcp-remote):", bold=True))
     click.echo(f"  npx mcp-remote {endpoint_url}")
     click.echo()
+    lab_url = endpoint_url.rsplit("/", 1)[0] + "/lab"
+    click.echo(click.style("Voice Lab:", bold=True))
+    click.echo(f"  {lab_url}")
+    click.echo()
     click.echo("Press Ctrl+C to stop the server")
     click.echo()
 
     # Create the app with the selected transport (fastmcp 2.14+ API)
     app = mcp.http_app(transport=transport, path=endpoint_path)
+
+    # Voice Lab (/lab): audition and curate the clone registry. Appended to the
+    # existing routes rather than mounted as a sub-app so it sits behind the
+    # same auth and IP-allowlist middleware the MCP endpoint does — it can
+    # edit the registry and restart the audio server, so it must not be the
+    # one door that opens without them.
+    from .voice_lab import lab_routes
+    app.routes.extend(lab_routes())
 
     # Note: Middleware is applied in reverse order (last added = first executed)
     # Add token auth middleware (checked after IP allowlist)

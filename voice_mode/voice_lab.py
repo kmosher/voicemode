@@ -1,0 +1,492 @@
+"""Voice Lab: a small web UI for auditioning and curating the clone registry.
+
+Mounted on ``voicemode serve`` at ``/lab`` because that server is already
+always-on and already knows where the registry and the TTS endpoint are. It
+synthesizes through the same ``/v1/audio/speech`` the announce path uses, but
+returns the audio to the browser instead of playing it locally — so
+auditioning never touches PortAudio, and the operator hears the result on
+whatever device they are actually wearing.
+
+The one piece of state that is not a file: speech-swift loads the registry
+once, into a process-wide singleton. Adding or removing ``no_hash`` therefore
+has no effect on the hash pool until that process restarts, so the UI compares
+marker mtimes against the server's start time and offers an explicit reload
+rather than pretending a toggle took effect.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import subprocess
+import time
+from typing import Any, Optional
+
+import httpx
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.routing import Route
+
+from . import voice_catalog
+from .config import TTS_BASE_URLS
+
+logger = logging.getLogger("voicemode")
+
+_SPEECH_SERVICE = "com.voicemode.speech-server"
+_PREVIEW_TIMEOUT = 120.0
+
+_DEFAULT_SAMPLE = (
+    "The deploy finished, all checks are green, and nothing needs your "
+    "attention right now."
+)
+
+
+def _tts_base_url() -> Optional[str]:
+    return TTS_BASE_URLS[0] if TTS_BASE_URLS else None
+
+
+def _tts_model() -> str:
+    from .config import TTS_MODELS
+    return TTS_MODELS[0] if TTS_MODELS else "aufklarer/VoxCPM2-MLX-bf16"
+
+
+def _speech_server_started_at() -> Optional[float]:
+    """Epoch seconds when the audio server started, or None if not running.
+
+    Uses ``ps -o lstart=``: the registry lives in that process's memory, so its
+    start time is the only honest answer to "is what's loaded current?".
+    """
+    try:
+        pid = subprocess.run(["pgrep", "-f", "speech-server"],
+                             capture_output=True, text=True, timeout=5)
+        first = pid.stdout.split()
+        if pid.returncode != 0 or not first:
+            return None
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", first[0]],
+                             capture_output=True, text=True, timeout=5)
+        stamp = out.stdout.strip()
+        if not stamp:
+            return None
+        return time.mktime(time.strptime(stamp))
+    except Exception as e:  # pragma: no cover - platform dependent
+        logger.debug("voice lab: cannot determine speech-server start time (%s)", e)
+        return None
+
+
+def _pending_pool_changes() -> list[str]:
+    """Voices whose ``no_hash`` marker changed after the audio server loaded.
+
+    A marker removed while the server was down leaves no file to stat, so this
+    undercounts in that one case; the reload button is always available.
+    """
+    started = _speech_server_started_at()
+    if started is None:
+        return []
+    pending = []
+    root = voice_catalog.voices_dir()
+    for voice in voice_catalog.list_voices():
+        marker = os.path.join(root, voice["id"], "no_hash")
+        try:
+            if os.path.getmtime(marker) > started:
+                pending.append(voice["id"])
+        except OSError:
+            continue
+    return pending
+
+
+async def _api_voices(request: Request) -> JSONResponse:
+    voices = await asyncio.to_thread(voice_catalog.list_voices)
+    pending = await asyncio.to_thread(_pending_pool_changes)
+    return JSONResponse({
+        "voices": voices,
+        "regions": sorted({v["region"] for v in voices}),
+        "pending_reload": pending,
+        "pool_size": sum(1 for v in voices if v["in_pool"]),
+        "sample_text": _DEFAULT_SAMPLE,
+        "tts_url": _tts_base_url(),
+    })
+
+
+async def _api_set_pool(request: Request) -> JSONResponse:
+    voice_id = request.path_params["voice_id"]
+    body = await request.json()
+    in_pool = bool(body.get("in_pool"))
+    reason = str(body.get("reason") or "")
+    if not in_pool and not reason:
+        reason = time.strftime("%Y-%m-%d") + ": excluded from the announce pool via voice lab"
+    try:
+        result = await asyncio.to_thread(
+            voice_catalog.set_pool_membership, voice_id, in_pool, reason)
+    except KeyError:
+        return JSONResponse({"error": f"no such voice: {voice_id}"}, status_code=404)
+    return JSONResponse(result)
+
+
+async def _api_set_labels(request: Request) -> JSONResponse:
+    voice_id = request.path_params["voice_id"]
+    body = await request.json()
+    fields = {k: v for k, v in body.items() if k in ("region", "gender", "rating", "notes")}
+    try:
+        meta = await asyncio.to_thread(voice_catalog.set_labels, voice_id, **fields)
+    except KeyError:
+        return JSONResponse({"error": f"no such voice: {voice_id}"}, status_code=404)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return JSONResponse({"id": voice_id, "meta": meta})
+
+
+async def _api_preview(request: Request) -> Response:
+    """Synthesize one line in one voice and hand the audio back to the browser.
+
+    Proxied rather than called directly from the page so the browser stays on
+    a single origin — the audio server sends no CORS headers, and giving it
+    any would widen who can drive it.
+    """
+    body = await request.json()
+    voice = str(body.get("voice") or "").strip()
+    text = str(body.get("text") or "").strip() or _DEFAULT_SAMPLE
+    if not voice:
+        return JSONResponse({"error": "voice is required"}, status_code=400)
+    base = _tts_base_url()
+    if not base:
+        return JSONResponse({"error": "no TTS endpoint configured"}, status_code=503)
+
+    payload = {
+        "model": _tts_model(),
+        "input": text,
+        "voice": voice,
+        "response_format": "wav",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=_PREVIEW_TIMEOUT) as client:
+            response = await client.post(f"{base.rstrip('/')}/audio/speech", json=payload)
+    except httpx.HTTPError as e:
+        return JSONResponse({"error": f"TTS request failed: {e}"}, status_code=502)
+    if response.status_code != 200:
+        return JSONResponse(
+            {"error": f"TTS returned {response.status_code}: {response.text[:200]}"},
+            status_code=502)
+    return Response(response.content, media_type="audio/wav",
+                    headers={"Cache-Control": "no-store"})
+
+
+async def _api_reload(request: Request) -> JSONResponse:
+    """Restart the audio server so it re-reads the registry.
+
+    This drops its resident models, so the next synthesis pays a reload — the
+    reason this is a button the operator presses once after a batch of edits
+    rather than something a toggle triggers on its own.
+    """
+    cmd = ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{_SPEECH_SERVICE}"]
+    proc = await asyncio.to_thread(
+        subprocess.run, cmd, capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        return JSONResponse(
+            {"error": (proc.stderr or proc.stdout or "kickstart failed").strip()},
+            status_code=500)
+    return JSONResponse({"reloaded": True})
+
+
+async def _page(request: Request) -> HTMLResponse:
+    return HTMLResponse(_HTML)
+
+
+def lab_routes() -> list[Route]:
+    """Routes to mount on the serve app."""
+    return [
+        Route("/lab", _page, methods=["GET"]),
+        Route("/lab/", _page, methods=["GET"]),
+        Route("/lab/api/voices", _api_voices, methods=["GET"]),
+        Route("/lab/api/voices/{voice_id}/pool", _api_set_pool, methods=["POST"]),
+        Route("/lab/api/voices/{voice_id}/labels", _api_set_labels, methods=["POST"]),
+        Route("/lab/api/preview", _api_preview, methods=["POST"]),
+        Route("/lab/api/reload", _api_reload, methods=["POST"]),
+    ]
+
+
+_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice Lab</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #fff; --ink: #1c1b19; --muted: #6b6862;
+    --line: #e2e0db; --accent: #b4531f; --ok: #2f6f4f; --off: #b03030;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16151a; --panel: #201f26; --ink: #ece9e4; --muted: #9a958d;
+      --line: #322f3a; --accent: #e08a4e; --ok: #63b98c; --off: #e07a7a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.5 ui-sans-serif, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 18px 22px 12px; border-bottom: 1px solid var(--line);
+           position: sticky; top: 0; background: var(--bg); z-index: 5; }
+  h1 { margin: 0 0 10px; font-size: 18px; letter-spacing: -0.01em; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  select, input[type=text], textarea, button {
+    font: inherit; color: var(--ink); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; }
+  textarea { width: 100%; resize: vertical; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .sample { padding: 0 22px 14px; border-bottom: 1px solid var(--line); }
+  .stats { color: var(--muted); font-size: 13px; }
+  .banner { margin: 12px 22px 0; padding: 10px 12px; border-radius: 8px;
+            border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  main { padding: 16px 22px 60px; }
+  .region { margin-bottom: 26px; }
+  .region h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
+               color: var(--muted); margin: 0 0 8px; }
+  .grid { display: grid; gap: 10px;
+          grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--line);
+          border-radius: 10px; padding: 11px 12px; }
+  .card.out { opacity: .58; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .vid { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+         font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+  .tags { margin-left: auto; display: flex; gap: 5px; align-items: center; }
+  .tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line);
+         border-radius: 999px; padding: 1px 7px; }
+  .tag.guess { font-style: italic; }
+  .pool { font-size: 12px; font-weight: 600; }
+  .pool.in { color: var(--ok); } .pool.out { color: var(--off); }
+  .card .row + .row { margin-top: 8px; }
+  .stars { letter-spacing: 2px; color: var(--muted); cursor: pointer;
+           font-size: 15px; user-select: none; background: none; border: 0; padding: 0; }
+  .stars .on { color: var(--accent); }
+  .note { width: 100%; font-size: 12px; }
+  .err { color: var(--off); font-size: 12px; }
+  .playing { animation: pulse 1s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .45; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Voice Lab</h1>
+  <div class="controls">
+    <select id="region"><option value="">All regions</option></select>
+    <select id="gender">
+      <option value="">Any gender</option>
+      <option value="female">Female</option>
+      <option value="male">Male</option>
+      <option value="unknown">Unknown</option>
+    </select>
+    <select id="pool">
+      <option value="">In pool or not</option>
+      <option value="in">In pool only</option>
+      <option value="out">Excluded only</option>
+    </select>
+    <input type="text" id="search" placeholder="filter by id…" size="16">
+    <span class="stats" id="stats"></span>
+  </div>
+</header>
+
+<div class="sample">
+  <textarea id="sample" rows="2"></textarea>
+  <div class="stats">Click any voice to hear this line. Audio plays in the browser, on whatever output this page is using.</div>
+</div>
+
+<div id="banner" class="banner" hidden>
+  <span id="banner-text"></span>
+  <button id="reload" class="primary">Reload audio server</button>
+</div>
+
+<main id="list"></main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+let VOICES = [];
+let audio = null;
+
+async function load() {
+  const r = await fetch('lab/api/voices');
+  const data = await r.json();
+  VOICES = data.voices;
+  if (!$('#sample').value) $('#sample').value = data.sample_text;
+  const sel = $('#region');
+  if (sel.options.length === 1) {
+    for (const region of data.regions) {
+      const o = document.createElement('option');
+      o.value = o.textContent = region;
+      sel.appendChild(o);
+    }
+  }
+  const pending = data.pending_reload || [];
+  $('#banner').hidden = pending.length === 0;
+  $('#banner-text').textContent =
+    pending.length + ' pool change' + (pending.length === 1 ? '' : 's') +
+    ' since the audio server started. It loads the registry once at boot, so ' +
+    'the hash pool still reflects the old list until it restarts.';
+  $('#stats').textContent = data.pool_size + ' of ' + VOICES.length + ' in the pool';
+  render();
+}
+
+function render() {
+  const region = $('#region').value, gender = $('#gender').value;
+  const pool = $('#pool').value, q = $('#search').value.trim().toLowerCase();
+  const shown = VOICES.filter(v =>
+    (!region || v.region === region) &&
+    (!gender || v.gender === gender) &&
+    (!pool || (pool === 'in') === v.in_pool) &&
+    (!q || v.id.toLowerCase().includes(q)));
+
+  const byRegion = new Map();
+  for (const v of shown) {
+    if (!byRegion.has(v.region)) byRegion.set(v.region, []);
+    byRegion.get(v.region).push(v);
+  }
+  const list = $('#list');
+  list.textContent = '';
+  for (const [name, voices] of [...byRegion].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const sec = document.createElement('section');
+    sec.className = 'region';
+    const h = document.createElement('h2');
+    h.textContent = name + ' · ' + voices.length;
+    const grid = document.createElement('div');
+    grid.className = 'grid';
+    voices.forEach(v => grid.appendChild(card(v)));
+    sec.append(h, grid);
+    list.appendChild(sec);
+  }
+}
+
+function card(v) {
+  const el = document.createElement('div');
+  el.className = 'card' + (v.in_pool ? '' : ' out');
+
+  const top = document.createElement('div');
+  top.className = 'row';
+  const id = document.createElement('span');
+  id.className = 'vid';
+  id.textContent = v.id;
+  const tags = document.createElement('span');
+  tags.className = 'tags';
+  for (const [text, guess] of [[v.gender, v.gender_inferred]]) {
+    const t = document.createElement('span');
+    t.className = 'tag' + (guess ? ' guess' : '');
+    t.textContent = text;
+    t.title = guess ? 'inferred from the id' : 'set by you';
+    tags.appendChild(t);
+  }
+  top.append(id, tags);
+
+  const actions = document.createElement('div');
+  actions.className = 'row';
+  const play = document.createElement('button');
+  play.textContent = '▶ Play';
+  play.onclick = () => preview(v.id, play);
+  const toggle = document.createElement('button');
+  toggle.textContent = v.in_pool ? 'Remove from pool' : 'Add to pool';
+  toggle.onclick = () => setPool(v, !v.in_pool);
+  const state = document.createElement('span');
+  state.className = 'pool ' + (v.in_pool ? 'in' : 'out');
+  state.textContent = v.in_pool ? 'in pool' : 'excluded';
+  state.title = v.excluded_reason || '';
+  actions.append(play, toggle, state);
+
+  const rate = document.createElement('div');
+  rate.className = 'row';
+  const stars = document.createElement('button');
+  stars.className = 'stars';
+  stars.title = 'Click to rate 1-5; click the current rating to clear';
+  drawStars(stars, v.rating || 0);
+  stars.onclick = (e) => {
+    const n = Math.min(5, Math.ceil((e.offsetX / stars.offsetWidth) * 5)) || 1;
+    const next = v.rating === n ? null : n;
+    setLabels(v, { rating: next }).then(() => drawStars(stars, next || 0));
+  };
+  const note = document.createElement('input');
+  note.type = 'text';
+  note.className = 'note';
+  note.placeholder = 'notes…';
+  note.value = v.notes || '';
+  note.onchange = () => setLabels(v, { notes: note.value });
+  rate.append(stars, note);
+
+  el.append(top, actions, rate);
+  return el;
+}
+
+function drawStars(el, n) {
+  el.textContent = '';
+  for (let i = 1; i <= 5; i++) {
+    const s = document.createElement('span');
+    if (i <= n) s.className = 'on';
+    s.textContent = '★';
+    el.appendChild(s);
+  }
+}
+
+async function preview(id, btn) {
+  if (audio) { audio.pause(); audio = null; }
+  btn.classList.add('playing');
+  btn.textContent = '… synthesizing';
+  try {
+    const r = await fetch('lab/api/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ voice: id, text: $('#sample').value }),
+    });
+    if (!r.ok) {
+      const e = await r.json().catch(() => ({ error: r.statusText }));
+      throw new Error(e.error || r.statusText);
+    }
+    audio = new Audio(URL.createObjectURL(await r.blob()));
+    audio.onended = () => { btn.textContent = '▶ Play'; btn.classList.remove('playing'); };
+    await audio.play();
+    btn.textContent = '■ Playing';
+  } catch (e) {
+    btn.textContent = '▶ Play';
+    btn.classList.remove('playing');
+    alert('Preview failed: ' + e.message);
+  }
+}
+
+async function setPool(v, inPool) {
+  await fetch('lab/api/voices/' + encodeURIComponent(v.id) + '/pool', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ in_pool: inPool }),
+  });
+  await load();
+}
+
+async function setLabels(v, fields) {
+  const r = await fetch('lab/api/voices/' + encodeURIComponent(v.id) + '/labels', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(fields),
+  });
+  if (r.ok) Object.assign(v, fields);
+  return r;
+}
+
+$('#reload').onclick = async (e) => {
+  e.target.disabled = true;
+  e.target.textContent = 'Reloading…';
+  const r = await fetch('lab/api/reload', { method: 'POST' });
+  e.target.disabled = false;
+  e.target.textContent = 'Reload audio server';
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    alert('Reload failed: ' + (err.error || r.statusText));
+    return;
+  }
+  setTimeout(load, 1500);
+};
+
+for (const id of ['#region', '#gender', '#pool']) $(id).onchange = render;
+$('#search').oninput = render;
+load();
+</script>
+</body>
+</html>
+"""
