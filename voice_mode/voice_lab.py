@@ -78,6 +78,11 @@ _ENGINES: Dict[str, Dict[str, Any]] = {
         "label": "VoxCPM2",
         "note": "48 kHz. Roughly 2-4x slower than F5; better English WER.",
     },
+    "cosyvoice": {
+        "label": "CosyVoice",
+        "note": "24 kHz. Fastest here (~0.7s warm). Clones from a speaker "
+                "embedding, not the reference waveform — a different kind of clone.",
+    },
     "fish-s2-pro": {
         "label": "Fish S2 Pro",
         "note": "44.1 kHz via the mlx-speech sidecar. Supports [emotion] tags inline.",
@@ -140,7 +145,7 @@ def _engine_payload(engine: str, voice: str, text: str) -> Dict[str, Any]:
             pass
         payload["voice"] = voice
         return payload
-    if engine == "voxcpm2":
+    if engine in ("voxcpm2", "cosyvoice"):
         entry_dir = os.path.join(voice_catalog.voices_dir(), voice)
         ref_wav = os.path.join(entry_dir, "ref.wav")
         try:
@@ -148,8 +153,10 @@ def _engine_payload(engine: str, voice: str, text: str) -> Dict[str, Any]:
                 ref_text = f.read().strip()
         except OSError:
             ref_text = ""
-        payload.update({"voice": "voxcpm2", "clone_ref": ref_wav})
-        if ref_text:
+        payload.update({"voice": engine, "clone_ref": ref_wav})
+        # CosyVoice conditions on a speaker embedding and has nowhere to put a
+        # transcript; sending one would be ignored at best.
+        if ref_text and engine != "cosyvoice":
             payload["clone_ref_text"] = ref_text
         return payload
     payload["voice"] = voice
@@ -376,6 +383,34 @@ async def _api_set_labels(request: Request) -> JSONResponse:
     return JSONResponse({"id": voice_id, "meta": meta})
 
 
+async def _api_reference(request: Request) -> Response:
+    """Serve a voice's own ref.wav.
+
+    Clone quality is bounded by the reference, so a voice that sounds thin or
+    roomy across every engine is usually a reference problem rather than a
+    model one — and that is only audible by listening to the source.
+    """
+    voice_id = request.path_params["voice_id"]
+    known = {v["id"] for v in await asyncio.to_thread(voice_catalog.list_voices)}
+    # Checked against the registry rather than sanitized: the id indexes a
+    # directory, so membership is the only guarantee that keeps a crafted
+    # value from naming a file outside it.
+    if voice_id not in known:
+        return JSONResponse({"error": f"no such voice: {voice_id}"}, status_code=404)
+    path = os.path.join(voice_catalog.voices_dir(), voice_id, "ref.wav")
+    try:
+        data = await asyncio.to_thread(_read_bytes, path)
+    except OSError as e:
+        return JSONResponse({"error": f"cannot read reference: {e}"}, status_code=500)
+    return Response(data, media_type="audio/wav",
+                    headers={"Cache-Control": "no-store"})
+
+
+def _read_bytes(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
 async def _api_preview(request: Request) -> Response:
     """Synthesize one line in one voice and hand the audio back to the browser.
 
@@ -514,6 +549,7 @@ def lab_routes() -> list[Route]:
         Route("/lab/api/voices/{voice_id}/pool", _api_set_pool, methods=["POST"]),
         Route("/lab/api/voices/{voice_id}/labels", _api_set_labels, methods=["POST"]),
         Route("/lab/api/preview", _api_preview, methods=["POST"]),
+        Route("/lab/api/voices/{voice_id}/reference", _api_reference, methods=["GET"]),
         Route("/lab/api/generate", _api_generate, methods=["POST"]),
         Route("/lab/api/generate/status", _api_generate_status, methods=["GET"]),
         Route("/lab/api/generate/cancel", _api_generate_cancel, methods=["POST"]),
@@ -773,6 +809,10 @@ function card(v) {
   const play = document.createElement('button');
   play.textContent = '▶ Play';
   play.onclick = () => preview(v.id, play);
+  const ref = document.createElement('button');
+  ref.textContent = '♪ Ref';
+  ref.title = 'Play this voice\'s source clip:\n' + (v.ref_text || '');
+  ref.onclick = () => playReference(v.id, ref);
   const toggle = document.createElement('button');
   toggle.textContent = v.in_pool ? 'Remove from pool' : 'Add to pool';
   toggle.onclick = () => setPool(v, !v.in_pool);
@@ -780,7 +820,7 @@ function card(v) {
   state.className = 'pool ' + (v.in_pool ? 'in' : 'out');
   state.textContent = v.in_pool ? 'in pool' : 'excluded';
   state.title = v.excluded_reason || '';
-  actions.append(play, toggle, state);
+  actions.append(play, ref, toggle, state);
 
   const rate = document.createElement('div');
   rate.className = 'row';
@@ -850,6 +890,27 @@ async function preview(id, btn) {
     btn.textContent = '▶ Play';
     btn.classList.remove('playing');
     alert('Preview failed: ' + e.message);
+  }
+}
+
+// The reference is a file on disk, so it needs no engine, no cache and no
+// synthesis — which is also why it is the fastest way to tell a bad clone
+// apart from a bad source.
+async function playReference(id, btn) {
+  releaseAudio();
+  btn.classList.add('playing');
+  try {
+    const r = await fetch('lab/api/voices/' + encodeURIComponent(id) + '/reference');
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    audioUrl = URL.createObjectURL(await r.blob());
+    audio = new Audio(audioUrl);
+    const done = () => { btn.classList.remove('playing'); releaseAudio(); };
+    audio.onended = done;
+    audio.onerror = done;
+    audio.play().catch(e => { done(); console.warn('voice lab: playback blocked', e); });
+  } catch (e) {
+    btn.classList.remove('playing');
+    alert('Reference failed: ' + e.message);
   }
 }
 

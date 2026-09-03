@@ -170,3 +170,26 @@ def test_sidecar_engines_are_keyed_apart_in_the_cache(cache):
     keys = {vl._cache_key("t", "m", e)
             for e in ("zipvoice", "zipvoice-distill", "audio8")}
     assert len(keys) == 3
+
+
+def test_cosyvoice_payload_omits_the_transcript(tmp_path, monkeypatch):
+    monkeypatch.setenv("VOICEMODE_VOICES_DIR", str(tmp_path))
+    d = tmp_path / "ed_irish_m"
+    d.mkdir()
+    (d / "ref.wav").write_bytes(b"RIFF")
+    (d / "ref.txt").write_text("the reference transcript")
+
+    cosy = vl._engine_payload("cosyvoice", "ed_irish_m", "hello")
+    vox = vl._engine_payload("voxcpm2", "ed_irish_m", "hello")
+
+    # Both are clone requests against the same reference, but CosyVoice
+    # conditions on a speaker embedding and has nowhere to put a transcript.
+    assert cosy["voice"] == "cosyvoice"
+    assert cosy["clone_ref"] == str(d / "ref.wav")
+    assert "clone_ref_text" not in cosy
+    assert vox["clone_ref_text"] == "the reference transcript"
+
+
+def test_reference_route_is_registered():
+    paths = {r.path for r in vl.lab_routes()}
+    assert "/lab/api/voices/{voice_id}/reference" in paths
