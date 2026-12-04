@@ -1,12 +1,12 @@
 {
   "name": "voicemode",
   "description": "Voice conversations with Claude Code using local speech-to-text and text-to-speech",
-  "version": "8.6.1p0",
+  "version": "8.6.1p1",
   "author": {
     "name": "Mike Bailey",
     "email": "mike@failmode.com"
   },
-  "commands": "./.claude/commands/",
+  "commands": "./commands/",
   "skills": "./.claude/skills/",
   "agents": [],
   "hooks": [
@@ -16,5 +16,15 @@
     "./voice_mode/data/hooks/stop.json",
     "./voice_mode/data/hooks/pre-compact.json",
     "./voice_mode/data/hooks/permission-request.json"
-  ]
+  ],
+  "mcpServers": {
+    "voicemode": {
+      "type": "stdio",
+      "command": "voicemode-mcp-launcher",
+      "env": {
+        "#VOICEMODE_SAVE_ALL": "true",
+        "VOICEMODE_PAUSE_SPOTIFY_DURING_LISTEN": "1"
+      }
+    }
+  }
 }

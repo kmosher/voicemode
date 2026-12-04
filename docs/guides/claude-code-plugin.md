@@ -98,7 +98,7 @@ still `mcp__voicemode__*`. There is one server either way. See
 
 ## Transport Modes: Local stdio vs Remote HTTP
 
-The plugin ships **one** checked-in `.mcp.json` entry — a single `type: stdio`
+The plugin ships **one** MCP server entry, in `plugin.json`'s `mcpServers`, — a single `type: stdio`
 server, `voicemode`, whose command is a first-party smart launcher
 (`voicemode-mcp-launcher`, shipped in the package). The *launcher* selects the
 transport from one environment variable, `VOICEMODE_MCP_URL`:

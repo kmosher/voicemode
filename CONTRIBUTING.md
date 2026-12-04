@@ -73,7 +73,7 @@ This starts a voice conversation directly, without needing Claude Code or MCP.
 
 ### Testing with MCP
 
-The repo's `.mcp.json` uses `uv run voicemode`, which automatically runs your local development version when Claude Code is started in the repo directory. No configuration changes needed.
+The repo does not ship a project `.mcp.json` (Claude Code's sandbox refuses to write one); the plugin declares the server in `.claude-plugin/plugin.json`. To test local changes, install the plugin from this checkout as a directory marketplace, or add a user-scoped server with `claude mcp add`.
 
 1. Start Claude Code from the voicemode repo directory
 2. Your code changes are immediately available via the MCP tools

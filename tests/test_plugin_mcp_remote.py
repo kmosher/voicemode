@@ -29,24 +29,26 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MCP_JSON = REPO_ROOT / ".mcp.json"
+MCP_JSON = REPO_ROOT / ".claude-plugin" / "plugin.json"
 CONFIG_PY = REPO_ROOT / "voice_mode" / "config.py"
 HOOK_RECEIVER = REPO_ROOT / "voice_mode" / "data" / "hooks" / "voicemode-hook-receiver.sh"
 
 # VM-1314: the single entry runs the smart launcher, not `voicemode` directly.
 # VM-1340: invoked as a bare console-script command, NOT `uv run ...`. This
-# `.mcp.json` is dual-use -- it is both the shipped plugin MCP config AND the
-# repo's own project `.mcp.json` (used whenever Claude Code runs inside this
-# repo). That rules out `uv run` (resolves a project from cwd, so it couples
-# startup to whatever dir Claude Code is in) and any `${CLAUDE_PLUGIN_ROOT}`
-# form (expanded only in plugin context, empty in project context). A bare
+# The server is declared in plugin.json's `mcpServers` rather than a `.mcp.json`
+# file, because Claude Code's sandbox refuses to write `.mcp.json` and so cannot
+# check out a repo that tracks one. `uv run` stays ruled out: it resolves a
+# project from cwd, coupling startup to whatever dir Claude Code is in. A bare
 # console-script command is PATH-neutral vs the old `uv` (the `uv` binary
 # lives in the same bin dir as the script) and behaves identically in both
 # contexts. See task VM-1340.
 EXPECTED_STDIO_ENTRY = {
     "type": "stdio",
     "command": "voicemode-mcp-launcher",
-    "env": {"#VOICEMODE_SAVE_ALL": "true"},
+    "env": {
+        "#VOICEMODE_SAVE_ALL": "true",
+        "VOICEMODE_PAUSE_SPOTIFY_DURING_LISTEN": "1",
+    },
 }
 
 
